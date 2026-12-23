@@ -15,12 +15,15 @@ VERSION="1.5.0"
 CONFIG_DIR="${HOME}/.config/git-persona"
 PROFILES_DIR="${CONFIG_DIR}/profiles"
 SSH_DIR="${HOME}/.ssh"
-GITCONFIG="${HOME}/.gitconfig"
+# git reads GIT_CONFIG_GLOBAL instead of ~/.gitconfig when it is set; writing
+# anywhere else would protect a file git never reads.
+GITCONFIG="${GIT_CONFIG_GLOBAL:-${HOME}/.gitconfig}"
 
 TMP_FILE=""
 RB_PROFILE=""
 RB_CONF=""
 INCLUDE_REASSIGNED=0
+BAK_WRITTEN=""
 
 # Profile fields populated by load_conf.
 P_id="" P_name="" P_email="" P_base_dir="" P_key_file="" P_profile_file="" P_key_owned=""
@@ -268,10 +271,10 @@ acquire_gitconfig_lock() {
             LOCK_MINE=1
             return 0
         fi
-        # A create that failed without the lock existing means the directory
-        # itself is unwritable, not contended: there is nothing to protect,
+        # The lock failing to appear is only contention when the directory is
+        # writable at all; on an unwritable target there is nothing to protect
         # and the write below reports the failure properly.
-        [ -e "$lock" ] || [ -L "$lock" ] || return 0
+        [ -w "$(dirname "$target")" ] || return 0
         sleep 0.1 2>/dev/null || sleep 1
         tries=$((tries + 1))
     done
@@ -299,7 +302,7 @@ file_mode() {
 # and CONFIG_DIR can live on another. The target is the resolved file, so a
 # symlinked ~/.gitconfig keeps its link.
 commit_gitconfig() {
-    local target made_backup=0 stage mode=""
+    local target mode=""
     target="$(resolve_link "$GITCONFIG")"
 
     if [ -f "$target" ] && cmp -s "$TMP_FILE" "$target"; then
@@ -307,36 +310,61 @@ commit_gitconfig() {
         TMP_FILE=""
         return 0
     fi
-    if [ -f "$target" ]; then
+    # The backup is the pre-command original: one per process, so the several
+    # commits of a single command never overwrite it with our own
+    # intermediate state. Older backups rotate to dated names, and only files
+    # matching our own pattern are ever pruned.
+    if [ -f "$target" ] && [ -z "$BAK_WRITTEN" ]; then
+        if [ -f "${CONFIG_DIR}/gitconfig.bak" ]; then
+            mv "${CONFIG_DIR}/gitconfig.bak" "${CONFIG_DIR}/gitconfig.bak.$(date +%Y%m%d%H%M%S 2>/dev/null || printf old)" 2>/dev/null
+        fi
         cp -p "$target" "${CONFIG_DIR}/gitconfig.bak"
-        made_backup=1
+        BAK_WRITTEN=1
+        local rotated count keep=5
+        count="$(find "$CONFIG_DIR" -maxdepth 1 -name 'gitconfig.bak.[0-9]*' 2>/dev/null | wc -l)"
+        while [ "$count" -gt "$keep" ]; do
+            rotated="$(find "$CONFIG_DIR" -maxdepth 1 -name 'gitconfig.bak.[0-9]*' 2>/dev/null | sort | head -1)"
+            [ -n "$rotated" ] || break
+            rm -f "$rotated"
+            count=$((count - 1))
+        done
+    fi
+    if [ -f "$target" ]; then
         mode="$(file_mode "$target")"
     fi
-    stage="${target}.stage.$$"
-    if ! cp "$TMP_FILE" "$stage" 2>/dev/null; then
-        if [ "$made_backup" = 1 ]; then
-            err "Failed to write $target. The previous content is saved in ${CONFIG_DIR}/gitconfig.bak"
-        else
-            err "Failed to write $target."
+
+    if [ "$LOCK_MINE" = 1 ] && [ -n "$LOCK_FILE" ]; then
+        # git's own protocol: the new content is written into the lock file
+        # itself, which is then renamed over the target. The rename is atomic,
+        # the lock is consumed by it, and no stage file ever exists.
+        if ! cat "$TMP_FILE" > "$LOCK_FILE" 2>/dev/null; then
+            err_write_failure "$target"
+            return 1
         fi
-        rm -f "$stage"
-        return 1
-    fi
-    [ -n "$mode" ] && chmod "$mode" "$stage" 2>/dev/null
-    if ! mv -f "$stage" "$target" 2>/dev/null; then
-        rm -f "$stage"
-        if [ "$made_backup" = 1 ]; then
-            err "Failed to write $target. The previous content is saved in ${CONFIG_DIR}/gitconfig.bak"
-        else
-            err "Failed to write $target."
+        [ -n "$mode" ] && chmod "$mode" "$LOCK_FILE" 2>/dev/null
+        if ! mv -f "$LOCK_FILE" "$target" 2>/dev/null; then
+            err_write_failure "$target"
+            return 1
         fi
+        LOCK_MINE=0
+        LOCK_FILE=""
+    else
+        err_write_failure "$target"
         return 1
     fi
     rm -f "$TMP_FILE"
     TMP_FILE=""
 }
 
-# The editors below match whole lines, so CRLF would make them miss existing
+err_write_failure() {
+    if [ -f "${CONFIG_DIR}/gitconfig.bak" ]; then
+        err "Failed to write $1. The previous content is saved in ${CONFIG_DIR}/gitconfig.bak"
+    else
+        err "Failed to write $1."
+    fi
+}
+
+# The editors below match whole lines# The editors below match whole lines, so CRLF would make them miss existing
 # blocks and mix line endings. Refuse instead of guessing.
 require_lf_gitconfig() {
     local cr=$'\r' target
@@ -829,11 +857,17 @@ dir_depth() {
 }
 
 # Section-name of a header line, lowercased, or empty for non-headers.
+# Trailing content does not disqualify the header: git accepts keys and
+# comments on the header line itself.
 section_name() {
     local t="${1#"${1%%[![:space:]]*}"}"
     case "$t" in
-        \[*\])
+        \[*)
             t="${t#\[}"
+            case "$t" in
+                *\]*) ;;
+                *) printf '%s' ""; return ;;
+            esac
             t="${t%%\]*}"
             # subsectioned headers: name is the first word
             t="${t%%[[:space:]]*}"
@@ -877,15 +911,19 @@ normalize_gitconfig() {
 
     new_tmp_file
     local nl=$'\n'
-    local line header_name cond dir
+    local line header_name
     local -a U_KIND=() U_TEXT=() U_DIR=() U_DEPTH=()
     local nunits=0
     local cur_kind="prelude" cur_text="" cur_dir=""
     local in_pif=0 pif_body="" pif_dir=""
     local user_include_present=0 user_present=0 core_present=0
-    local cr=$'\r'
+    local cr=$'\r' i j
 
     flush_unit() {
+        # a flush with no content is a phantom: after a persona block is
+        # finalized, the header that ended it triggers a second flush with an
+        # empty buffer, which must not become a unit of its own
+        [ -z "$cur_text" ] && [ "$nunits" -gt 0 ] && return 0
         U_KIND[$nunits]="$cur_kind"
         U_TEXT[$nunits]="$cur_text"
         U_DIR[$nunits]="$cur_dir"
@@ -898,14 +936,12 @@ normalize_gitconfig() {
         cur_text="" cur_dir=""
     }
 
-    local src="$GITCONFIG"
-    [ -f "$src" ] || src=/dev/null
+    local srcfile="$GITCONFIG"
+    [ -f "$srcfile" ] || srcfile=/dev/null
 
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%"$cr"}"
         if is_section_start "$line"; then
-            # A persona includeIf block only stays persona if its whole body
-            # is persona paths; the body is re-checked here, so collect first.
             if [ "$in_pif" = 1 ]; then
                 if [ -n "$pif_dir" ] && is_persona_only_block "$pif_body"; then
                     cur_kind="pif"
@@ -935,7 +971,12 @@ normalize_gitconfig() {
             case "$header_name" in
                 user) user_present=1 ;;
                 core) core_present=1 ;;
-                include) user_include_present=1 ;;
+                include)
+                    # a plain include is opaque just like a user includeIf:
+                    # it can pull in identity keys, so it is a barrier
+                    cur_kind="uif"
+                    user_include_present=1
+                    ;;
             esac
             cur_text="${line}${nl}"
             continue
@@ -944,7 +985,7 @@ normalize_gitconfig() {
             pif_body="${pif_body}${line}${nl}"
         fi
         cur_text="${cur_text}${line}${nl}"
-    done < "$src"
+    done < "$srcfile"
     if [ "$in_pif" = 1 ]; then
         if [ -n "$pif_dir" ] && is_persona_only_block "$pif_body"; then
             cur_kind="pif"
@@ -955,19 +996,16 @@ normalize_gitconfig() {
         fi
         in_pif=0
     fi
-    # flush the final unit if it holds anything at all
     if [ -n "$cur_text" ] || [ "$nunits" -eq 0 ]; then
         flush_unit
     fi
 
-    # Reassemble: seeds, non-pif units in original order, then the depth-sorted
-    # persona cluster. Separation is convergence-critical: blank lines in the
-    # file attach to the unit above them when re-parsed, so units print
-    # verbatim except persona blocks (whose trailing blank lines are stripped)
-    # and a blank separator is only ever added where none exists. A second
-    # pass then parses back exactly what the first wrote.
+    # Reassemble. Separation is convergence-critical: blank lines in the file
+    # attach to the unit above them when re-parsed, so units print verbatim
+    # except persona blocks in cluster mode (whose trailing blank lines are
+    # stripped), and a blank separator is only ever added where none exists.
     local out=""
-    local bt j
+    local bt
 
     ends_blank() {
         case "$out" in
@@ -992,12 +1030,49 @@ normalize_gitconfig() {
     fi
 
     if [ "$user_include_present" = 1 ]; then
-        # Never reorder around the user's own includes: every unit keeps its
-        # place verbatim, nothing is sorted, and we say so.
+        # Freeze only what is needed: user includes are opaque — they can
+        # pull in identity keys — so no persona content ever crosses one.
+        # Inside each barrier-free segment the persona slots keep their
+        # positions but their contents take depth-sorted order.
+        local -a SEG_OF=() REASSIGNED=() slots=() deps=() order=()
+        local seg=0 maxseg=0 s k m a b key
         for ((i = 0; i < nunits; i++)); do
-            out="${out}${U_TEXT[$i]}"
+            REASSIGNED[$i]="${U_TEXT[$i]}"
+            case "${U_KIND[$i]}" in
+                uif) seg=$((seg + 1)); SEG_OF[$i]=-1 ;;
+                pif) SEG_OF[$i]=$seg ;;
+                *) SEG_OF[$i]=-1 ;;
+            esac
         done
-        NORMALIZE_NOTE="your own include/includeIf sections are present; persona rules were left in place, review their order manually"
+        maxseg=$seg
+        for ((s = 0; s <= maxseg; s++)); do
+            slots=() deps=() order=()
+            m=0
+            for ((i = 0; i < nunits; i++)); do
+                if [ "${SEG_OF[$i]}" = "$s" ]; then
+                    slots[$m]=$i
+                    deps[$m]="${U_DEPTH[$i]}"
+                    order[$m]=$m
+                    m=$((m + 1))
+                fi
+            done
+            [ "$m" -lt 2 ] && continue
+            for ((a = 1; a < m; a++)); do
+                key="${order[$a]}"
+                b=$((a - 1))
+                while [ "$b" -ge 0 ] && [ "${deps[${order[$b]}]}" -gt "${deps[$key]}" ]; do
+                    order[$((b + 1))]="${order[$b]}"
+                    b=$((b - 1))
+                done
+                order[$((b + 1))]="$key"
+            done
+            for ((k = 0; k < m; k++)); do
+                REASSIGNED[${slots[$k]}]="${U_TEXT[${slots[${order[$k]}]}]}"
+            done
+        done
+        for ((i = 0; i < nunits; i++)); do
+            out="${out}${REASSIGNED[$i]}"
+        done
     else
         for ((i = 0; i < nunits; i++)); do
             [ "${U_KIND[$i]}" = "pif" ] && continue
@@ -1007,15 +1082,15 @@ normalize_gitconfig() {
         local -a order=() oi=0
         for ((i = 0; i < nunits; i++)); do
             [ "${U_KIND[$i]}" = "pif" ] || continue
-            local -a neworder=() k=0 ins=0
+            local -a neworder=() k2=0 ins=0
             for ((j = 0; j < oi; j++)); do
                 if [ "$ins" = 0 ] && [ "${U_DEPTH[$i]}" -lt "${U_DEPTH[${order[$j]}]}" ]; then
-                    neworder[$k]=$i; k=$((k + 1)); ins=1
+                    neworder[$k2]=$i; k2=$((k2 + 1)); ins=1
                 fi
-                neworder[$k]=${order[$j]}; k=$((k + 1))
+                neworder[$k2]=${order[$j]}; k2=$((k2 + 1))
             done
             if [ "$ins" = 0 ]; then
-                neworder[$k]=$i; k=$((k + 1))
+                neworder[$k2]=$i; k2=$((k2 + 1))
             fi
             order=("${neworder[@]}")
             oi=$((oi + 1))
@@ -1044,9 +1119,32 @@ global_ssh_command() {
 # nothing when nothing keyed contains its folders, the user's own global
 # command when one exists, otherwise the plain default. $1 = profile_file,
 # $2 = base dir or folder the rule covers.
+
+# True when any nested pair of persona rules is misordered in the current
+# gitconfig; used to warn when a write could not fully repair ordering.
+ordering_violation_exists() {
+    scan_gitconfig_positions
+    local a b pos1 dir1 pos2 dir2
+    for ((a = 0; a < SC_NPIF; a++)); do
+        pos1="${SC_PIF_POS[$a]}"
+        dir1="${SC_PIF_DIR[$a]}"
+        for ((b = 0; b < SC_NPIF; b++)); do
+            [ "$a" = "$b" ] && continue
+            pos2="${SC_PIF_POS[$b]}"
+            dir2="${SC_PIF_DIR[$b]}"
+            if [ "$pos1" -gt "$pos2" ] && [ "$dir1" != "$dir2" ] && dir_within "$(dir_physical "$dir2")" "$(dir_physical "$dir1")"; then
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
 # True when dir sits inside any folder ruled by a keyed profile other than
 # the one in exclude_file. Nesting is judged on every folder rule in effect,
-# physical against physical, because that is what git resolves.
+# physical against physical, because that is what git resolves. Folder lists
+# are read line by line: a space in "My Projects" is ordinary data, and word
+# splitting would also expand glob characters.
 keyless_nested() {
     local dir="$1" exclude_file="$2"
     local conf phys kd
@@ -1056,25 +1154,57 @@ keyless_nested() {
         load_conf_valid "$conf" || continue
         [ "${PROFILES_DIR}/${P_id}.gitconfig" = "$exclude_file" ] && continue
         [ -n "$P_key_file" ] || continue
-        for kd in "$P_base_dir" $(persona_dirs_for "${PROFILES_DIR}/${P_id}.gitconfig"); do
+        while IFS= read -r kd; do
             [ -n "$kd" ] || continue
             if dir_within "$phys" "$(dir_physical "$kd")" || dir_within "$dir" "$kd"; then
                 return 0
             fi
-        done
+        done <<KEYLESS_EOF
+$P_base_dir
+$(persona_dirs_for "${PROFILES_DIR}/${P_id}.gitconfig")
+KEYLESS_EOF
     done
+    return 1
+}
+
+# True when any folder ruled by the keyless profile nests inside a keyed one.
+keyless_profile_nested() {
+    local profile_file="$1" base_dir="$2"
+    local fd
+    while IFS= read -r fd; do
+        [ -n "$fd" ] || continue
+        keyless_nested "$fd" "$profile_file" && return 0
+    done <<KEYLESS2_EOF
+$base_dir
+$(persona_dirs_for "$profile_file")
+KEYLESS2_EOF
     return 1
 }
 
 sync_keyless_ssh() {
     local profile_file="$1" dir="$2"
     local key_file_cmd
-    if keyless_nested "$dir" "$profile_file"; then
+    if keyless_profile_nested "$profile_file" "$dir"; then
         key_file_cmd="$(global_ssh_command)"
         git config --file "$profile_file" core.sshCommand "${key_file_cmd:-ssh}"
     else
         git config --file "$profile_file" --unset core.sshCommand 2>/dev/null || true
     fi
+}
+
+# Recompute every keyless profile's SSH line. Nesting relationships change
+# when any profile or folder rule appears or disappears, so create,
+# use-folder and delete all re-evaluate the whole set.
+sync_all_keyless() {
+    local conf pf
+    for conf in "${PROFILES_DIR}"/*.conf; do
+        [ -f "$conf" ] || continue
+        load_conf_valid "$conf" || continue
+        [ -n "$P_key_file" ] && continue
+        pf="${PROFILES_DIR}/${P_id}.gitconfig"
+        [ -f "$pf" ] || continue
+        sync_keyless_ssh "$pf" "$P_base_dir"
+    done
 }
 
 # Every gitdir target whose includeIf block points at the given profile file.
@@ -1238,8 +1368,9 @@ cmd_create() {
 
     add_include_if "$base_dir" "$profile_file"
     normalize_gitconfig
-    if [ -z "$key_file" ]; then
-        sync_keyless_ssh "$profile_file" "$base_dir"
+    sync_all_keyless
+    if ordering_violation_exists; then
+        err "Warning: a nested folder rule could not be fully ordered — your own include blocks the repair. Repos under the nested folder will use the wrong profile; run 'git persona check' for details."
     fi
 
     trap - ERR
@@ -1333,6 +1464,7 @@ cmd_delete() {
     local key_file="$P_key_file"
     local profile_file="$P_profile_file"
     local base_dir="$P_base_dir"
+    local key_owned="$P_key_owned"
     local key_name="${key_file#"${SSH_DIR}"/}"
     local damaged=0
     [ -n "$P_conf_id" ] || damaged=1
@@ -1342,6 +1474,7 @@ cmd_delete() {
     remove_include_if "$profile_file"
     prune_pristine_seeds
     rm -f "$profile_file" "${PROFILES_DIR}/${id}.conf"
+    sync_all_keyless
 
     if [ "$damaged" = 1 ]; then
         err "Warning: the conf of '$id' is damaged (it has no id). Its profile files were removed; any SSH key was not touched."
@@ -1349,7 +1482,7 @@ cmd_delete() {
         echo "No SSH key is associated with this profile."
     elif [ "$remove_keys" != true ]; then
         echo "SSH key kept: $key_file (use --with-keys to also remove it)"
-    elif [ "$P_key_owned" != "1" ]; then
+    elif [ "$key_owned" != "1" ]; then
         # Confs from before 1.4.0 have no key_owned field, and there is no way
         # to tell whether git-persona generated their key, so keep it.
         echo "SSH key kept: $key_file (not recorded as generated by git-persona; remove it manually if you are sure)"
@@ -1436,8 +1569,9 @@ cmd_use_folder() {
 
     add_include_if "$folder" "$P_profile_file"
     normalize_gitconfig
-    if [ -z "$P_key_file" ]; then
-        sync_keyless_ssh "$P_profile_file" "$folder"
+    sync_all_keyless
+    if ordering_violation_exists; then
+        err "Warning: a nested folder rule could not be fully ordered — your own include blocks the repair. Repos under the nested folder will use the wrong profile; run 'git persona check' for details."
     fi
 
     echo "Profile '$id' applied to folder: $folder"
@@ -1511,6 +1645,89 @@ prune_pristine_seeds() {
 # language, with --fix for the mechanical repairs. Exit codes: 0 clean,
 # 1 findings, 2 the audit itself could not complete.
 
+# ── resolved-identity probe ──────────────────────────────────────────────────
+#
+# Position scanning explains causes, but only git itself knows the truth of
+# what a repo will commit as: include chains, keys written on section header
+# lines, XDG config and mixed blocks all flatten through git's own rules. The
+# probe rebuilds the effective configuration in a scratch mirror — every
+# gitdir condition is translated by one constant path prefix, so containment
+# relations survive exactly — and lets git resolve the identity for a scratch
+# repo at the mirrored position of each ruled folder. Nothing is ever written
+# into a user's folder.
+#
+# Honest limits: an includeIf condition written relative (./) resolves
+# against the including file's real location, which the mirror cannot
+# reproduce; such rules simply never match in the probe. Header lines too
+# exotic for the faithful parser are copied verbatim and likewise never
+# match. Both cost coverage in exotic setups, never correctness in ordinary
+# ones.
+
+PROBE_SCRATCH=""
+PROBE_COPY=""
+
+build_probe_config() {
+    PROBE_SCRATCH="$(mktemp -d "${CONFIG_DIR}/probe.XXXXXX")"
+    PROBE_COPY="${PROBE_SCRATCH}/config"
+    local line cond parts
+    : > "$PROBE_COPY"
+
+    # effective global order: system (unless disabled), XDG, then the main file
+    local source
+    for source in ${GIT_CONFIG_NOSYSTEM:+/dev/null/null} /etc/gitconfig "${HOME}/.config/git/config" "$GITCONFIG"; do
+        case "$source" in
+            /dev/null/null) continue ;;
+        esac
+        [ -f "$source" ] || continue
+        [ -r "$source" ] || continue
+        while IFS= read -r line || [ -n "$line" ]; do
+            if is_includeif_header "$line" && includeif_condition "$line"; then
+                local icase=0
+                if parse_gitdir_condition "$INCLUDEIF_COND"; then
+                    icase="$GD_ICASE"
+                    # one constant prefix translation: the scratch root is
+                    # prepended, so nesting depth and containment survive
+                    if [ "$icase" = 1 ]; then
+                        printf '[includeIf "gitdir/i:%s%s"]\n' "$PROBE_SCRATCH" "$GD_DIR" >> "$PROBE_COPY"
+                    else
+                        printf '[includeIf "gitdir:%s%s"]\n' "$PROBE_SCRATCH" "$GD_DIR" >> "$PROBE_COPY"
+                    fi
+                    continue
+                fi
+            fi
+            printf '%s\n' "$line" >> "$PROBE_COPY"
+        done < "$source"
+    done
+}
+
+# Resolve the identity for a hypothetical fresh repo directly inside the
+# ruled folder, exactly as git would. Prints five lines: the effective author
+# name and email, the effective committer name and email, and the ssh command.
+# author.*/committer.* override user.* at commit time without showing in
+# user.*, so reading only user.* would certify a false identity — the same
+# lie in miniature that this whole redesign exists to kill.
+probe_identity_in() {
+    local ruled_dir="$1"
+    local probe_repo="${PROBE_SCRATCH}${ruled_dir}/probe"
+    mkdir -p "$probe_repo"
+    git init -q "$probe_repo" 2>/dev/null || return 1
+    local u_name u_email a_name a_email c_name c_email ssh
+    u_name="$(GIT_CONFIG_GLOBAL="$PROBE_COPY" GIT_CONFIG_NOSYSTEM=1 git -C "$probe_repo" config user.name 2>/dev/null)"
+    u_email="$(GIT_CONFIG_GLOBAL="$PROBE_COPY" GIT_CONFIG_NOSYSTEM=1 git -C "$probe_repo" config user.email 2>/dev/null)"
+    a_name="$(GIT_CONFIG_GLOBAL="$PROBE_COPY" GIT_CONFIG_NOSYSTEM=1 git -C "$probe_repo" config author.name 2>/dev/null)"
+    a_email="$(GIT_CONFIG_GLOBAL="$PROBE_COPY" GIT_CONFIG_NOSYSTEM=1 git -C "$probe_repo" config author.email 2>/dev/null)"
+    c_name="$(GIT_CONFIG_GLOBAL="$PROBE_COPY" GIT_CONFIG_NOSYSTEM=1 git -C "$probe_repo" config committer.name 2>/dev/null)"
+    c_email="$(GIT_CONFIG_GLOBAL="$PROBE_COPY" GIT_CONFIG_NOSYSTEM=1 git -C "$probe_repo" config committer.email 2>/dev/null)"
+    ssh="$(GIT_CONFIG_GLOBAL="$PROBE_COPY" GIT_CONFIG_NOSYSTEM=1 git -C "$probe_repo" config core.sshCommand 2>/dev/null)"
+    printf '%s\n' "${a_name:-$u_name}" "${a_email:-$u_email}" "${c_name:-$u_name}" "${c_email:-$u_email}" "$ssh"
+}
+
+cleanup_probe() {
+    [ -n "$PROBE_SCRATCH" ] && rm -rf "$PROBE_SCRATCH"
+    PROBE_SCRATCH=""
+    PROBE_COPY=""
+}
+
 # Ordered scan of the resolved gitconfig. Fills SC_POS_KIND/SC_POS_INFO as
 # space-separated position-tagged lists. Kinds: user/core/author/committer
 # sections, pif (persona includeIf, with dir), uif (user include/includeIf).
@@ -1520,6 +1737,7 @@ scan_gitconfig_positions() {
     SC_PIF_PATH=()
     SC_NPIF=0
     SC_UIF=0
+    SC_UIF_POS=""
     SC_DANGLING=""
     SC_KEYPOS=""
     local line pos=0 in_pif=0 pif_dir="" pif_start=0 cur_section=""
@@ -1540,6 +1758,7 @@ scan_gitconfig_positions() {
                     pif_start=$pos
                 else
                     SC_UIF=1
+                    SC_UIF_POS="${SC_UIF_POS}${pos} "
                 fi
                 continue
             fi
@@ -1547,7 +1766,26 @@ scan_gitconfig_positions() {
             cur_section="$header_name"
             case "$header_name" in
                 include)
-                    SC_UIF=1 ;;
+                    SC_UIF=1
+                    SC_UIF_POS="${SC_UIF_POS}${pos} " ;;
+            esac
+            # git accepts a key on the header line itself: [user] name = H
+            case "$cur_section" in
+                user|core|author|committer)
+                    keyline="${line#*]}"
+                    case "$keyline" in
+                        *=*)
+                            keyname="${keyline%%=*}"
+                            keyname="${keyname%"${keyname##*[![:space:]]}"}"
+                            keyname="${keyname#"${keyname%%[![:space:]]*}"}"
+                            keyname="$(lowercase "$keyname")"
+                            case "${cur_section}.${keyname}" in
+                                user.name|user.email|core.sshcommand|author.name|author.email|committer.name|committer.email)
+                                    SC_KEYPOS="${SC_KEYPOS}${cur_section}.${keyname}:${pos} " ;;
+                            esac
+                            ;;
+                    esac
+                    ;;
             esac
             continue
         fi
@@ -1560,6 +1798,7 @@ scan_gitconfig_positions() {
                 [ -f "$PATH_VALUE" ] || SC_DANGLING="${SC_DANGLING}${PATH_VALUE} "
             else
                 SC_UIF=1
+                SC_UIF_POS="${SC_UIF_POS}${pif_start} "
             fi
             in_pif=0
             continue
@@ -1585,28 +1824,12 @@ scan_gitconfig_positions() {
     done < "$src"
 }
 
-cmd_check() {
-    local fix=0
-    case "${1:-}" in
-        --fix) fix=1 ;;
-        "") ;;
-        *) die "Usage: git-persona check [--fix]" ;;
-    esac
-
-    local findings=0 infos=0 fixed=0
-    require_lf_gitconfig
-
-    if [ -n "${GIT_CONFIG_GLOBAL:-}" ]; then
-        echo "warning: GIT_CONFIG_GLOBAL is set to $GIT_CONFIG_GLOBAL — git-persona reads and writes ${HOME}/.gitconfig, so it cannot see or protect the rules there."
-        infos=$((infos + 1))
-    fi
-
-    scan_gitconfig_positions
-
-    # inversion and overrides, judged by where the identity KEYS stand:
-    # user.*/core.sshCommand below the last persona rule win over every
-    # profile above them; author.*/committer.* win wherever they stand
-    local entry pos keyname keypos last_pif_pos=0 inversion=0 seen_ac="" pi=0
+# Audit logic, re-runnable: fills CF_FINDINGS and CF_FIXABLE, prints findings.
+# Positional findings explain causes; the probe is the verdict.
+check_emit_findings() {
+    CF_FINDINGS=0
+    CF_FIXABLE=0
+    local entry pos keyname keypos last_pif_pos=0 seen_ac="" pi=0
     for ((pi = 0; pi < SC_NPIF; pi++)); do
         [ "${SC_PIF_POS[$pi]}" -gt "$last_pif_pos" ] && last_pif_pos=${SC_PIF_POS[$pi]}
     done
@@ -1620,22 +1843,21 @@ cmd_check() {
                     *)
                         seen_ac="${seen_ac}${keyname} "
                         echo "finding: $keyname is set in the global config — it overrides the user.* of every profile in every folder."
-                        findings=$((findings + 1))
+                        CF_FINDINGS=$((CF_FINDINGS + 1))
                         ;;
                 esac
                 ;;
             *)
                 if [ "$last_pif_pos" -gt 0 ] && [ "$keypos" -gt "$last_pif_pos" ]; then
-                    echo "finding: $keyname sits below the profile rules and overrides every profile — run 'git persona check --fix'."
-                    inversion=1
-                    findings=$((findings + 1))
+                    echo "cause: $keyname sits below the profile rules."
+                    CF_FIXABLE=$((CF_FIXABLE + 1))
                 fi
                 ;;
         esac
     done
 
     # depth ordering: a shallower rule after a deeper one it contains
-    local ordering=0 a b pos1 dir1 pos2 dir2
+    local a b pos1 dir1 pos2 dir2
     for ((a = 0; a < SC_NPIF; a++)); do
         pos1="${SC_PIF_POS[$a]}"
         dir1="${SC_PIF_DIR[$a]}"
@@ -1643,48 +1865,89 @@ cmd_check() {
             [ "$a" = "$b" ] && continue
             pos2="${SC_PIF_POS[$b]}"
             dir2="${SC_PIF_DIR[$b]}"
-            # dir2 strictly inside dir1, but dir1's rule comes later: the deep rule loses
             if [ "$pos1" -gt "$pos2" ] && [ "$dir1" != "$dir2" ] && dir_within "$(dir_physical "$dir2")" "$(dir_physical "$dir1")"; then
-                echo "finding: the rule for $dir1 sits below the nested $dir2 — repos under $dir2 use the wrong profile. Run 'git persona check --fix'."
-                ordering=1
-                findings=$((findings + 1))
+                local uip blocked=0
+                for uip in $SC_UIF_POS; do
+                    if [ "$uip" -gt "$pos2" ] && [ "$uip" -lt "$pos1" ]; then
+                        blocked=1
+                        break
+                    fi
+                done
+                if [ "$blocked" = 1 ]; then
+                    echo "finding: the rule for $dir1 sits below the nested $dir2, and your own include lies between them — move the rule above it manually; automatic repair never crosses your includes."
+                    CF_FINDINGS=$((CF_FINDINGS + 1))
+                else
+                    echo "cause: the rule for $dir1 sits below the nested $dir2."
+                    CF_FIXABLE=$((CF_FIXABLE + 1))
+                fi
             fi
         done
     done
 
-    # dangling includes: the profile file is gone, the rule silently does nothing
-    local dangling=0 d
-    local seen_d=""
+    local d seen_d=""
     for d in $SC_DANGLING; do
         case " $seen_d " in *" $d "*) continue ;; esac
         seen_d="${seen_d}${d} "
-        echo "finding: a rule points at $d, which does not exist — repos under it fall back to the global identity. Run 'git persona check --fix'."
-        dangling=1
-        findings=$((findings + 1))
+        echo "finding: a rule points at $d, which does not exist — repos under it fall back to the global identity."
+        CF_FINDINGS=$((CF_FINDINGS + 1))
+        CF_FIXABLE=$((CF_FIXABLE + 1))
     done
 
-    # orphan profiles: exist but no rule references them — information only
-    local conf referenced=""
+    # rules written in ~/.gitconfig while git reads GIT_CONFIG_GLOBAL never apply
+    if [ -n "${GIT_CONFIG_GLOBAL:-}" ] && [ "$GITCONFIG" != "${HOME}/.gitconfig" ]; then
+        if [ -f "${HOME}/.gitconfig" ] && grep -q "\.config/git-persona/profiles/" "${HOME}/.gitconfig" 2>/dev/null; then
+            echo "finding: persona rules exist in ${HOME}/.gitconfig, but GIT_CONFIG_GLOBAL points at $GITCONFIG — git never reads them, so no profile applies anywhere. Move the rules, or unset GIT_CONFIG_GLOBAL."
+            CF_FINDINGS=$((CF_FINDINGS + 1))
+        fi
+    fi
+
+    # the probe: what git would actually resolve in each ruled folder
+    local pf exp_name exp_email exp_ssh got p_name p_email p_ssh ruled
+    build_probe_config
     for ((pi = 0; pi < SC_NPIF; pi++)); do
-        referenced="${referenced}${SC_PIF_PATH[$pi]} "
-    done
-    for conf in "${PROFILES_DIR}"/*.conf; do
-        [ -f "$conf" ] || continue
-        load_conf_valid "$conf" || continue
-        pf="${PROFILES_DIR}/${P_id}.gitconfig"
-        case " $referenced " in
-            *" $pf "*) ;;
-            *) echo "note: profile '${P_id}' has no folder rules — it only applies where you run 'git persona use'." ; infos=$((infos + 1)) ;;
-        esac
-        # keys the conf references but the disk does not have
-        if [ -n "$P_key_file" ] && [ ! -f "$P_key_file" ]; then
-            echo "finding: profile '${P_id}' expects SSH key $P_key_file, which is missing — pushes from its repos will fail. Re-create the key or edit the profile."
-            findings=$((findings + 1))
+        pf="${SC_PIF_PATH[$pi]}"
+        ruled="${SC_PIF_DIR[$pi]}"
+        [ -f "$pf" ] || continue
+        exp_name="$(git config --file "$pf" user.name 2>/dev/null || true)"
+        exp_email="$(git config --file "$pf" user.email 2>/dev/null || true)"
+        exp_ssh="$(git config --file "$pf" core.sshCommand 2>/dev/null || true)"
+        [ -n "$exp_name" ] && [ -n "$exp_email" ] || continue
+        got="$(probe_identity_in "$ruled" 2>/dev/null)"
+        p_name="$(printf '%s\n' "$got" | sed -n '1p')"
+        p_email="$(printf '%s\n' "$got" | sed -n '2p')"
+        pc_name="$(printf '%s\n' "$got" | sed -n '3p')"
+        pc_email="$(printf '%s\n' "$got" | sed -n '4p')"
+        p_ssh="$(printf '%s\n' "$got" | sed -n '5p')"
+        if [ "$p_name" != "$exp_name" ] || [ "$p_email" != "$exp_email" ] || [ "$pc_name" != "$exp_name" ] || [ "$pc_email" != "$exp_email" ]; then
+            echo "finding: repos under $ruled commit as '$p_name <$p_email>' instead of '$exp_name <$exp_email>'."
+            CF_FINDINGS=$((CF_FINDINGS + 1))
+        elif [ -n "$exp_ssh" ] && [ "$p_ssh" != "$exp_ssh" ]; then
+            echo "finding: repos under $ruled use a different SSH command than profile '${pf##*/}' sets."
+            CF_FINDINGS=$((CF_FINDINGS + 1))
         fi
     done
+    cleanup_probe
+}
 
-    # keyless-nested drift: the neutralizing sshCommand must match what the
-    # nesting rules require today, not what they required at creation time
+cmd_check() {
+    local fix=0
+    case "${1:-}" in
+        --fix) fix=1 ;;
+        "") ;;
+        *) die "Usage: git-persona check [--fix]" ;;
+    esac
+
+    require_lf_gitconfig
+
+    if [ -n "${GIT_CONFIG_GLOBAL:-}" ] && [ "$GITCONFIG" != "${HOME}/.gitconfig" ]; then
+        echo "note: GIT_CONFIG_GLOBAL is set — auditing $GITCONFIG, the file git actually reads."
+    fi
+
+    scan_gitconfig_positions
+    check_emit_findings
+
+    # keyless-nested drift, evaluated over every folder of the profile
+    local conf pf cur_ssh expect_ssh nested_any fd
     for conf in "${PROFILES_DIR}"/*.conf; do
         [ -f "$conf" ] || continue
         load_conf_valid "$conf" || continue
@@ -1692,60 +1955,98 @@ cmd_check() {
         pf="${PROFILES_DIR}/${P_id}.gitconfig"
         [ -f "$pf" ] || continue
         cur_ssh="$(git config --file "$pf" core.sshCommand 2>/dev/null || true)"
-        if keyless_nested "$P_base_dir" "$pf"; then
+        if keyless_profile_nested "$pf" "$P_base_dir"; then
             expect_ssh="$(global_ssh_command)"
             expect_ssh="${expect_ssh:-ssh}"
             if [ "$cur_ssh" != "$expect_ssh" ]; then
                 echo "finding: keyless profile '${P_id}' is nested inside a keyed profile, but its core.sshCommand ('$cur_ssh') does not match the required '$expect_ssh'. Run 'git persona check --fix'."
-                findings=$((findings + 1))
+                CF_FINDINGS=$((CF_FINDINGS + 1))
+                CF_FIXABLE=$((CF_FIXABLE + 1))
             fi
         elif [ -n "$cur_ssh" ]; then
-            echo "finding: keyless profile '${P_id}' is no longer nested inside a keyed profile, but still pins core.sshCommand — it hides your global SSH setup. Run 'git persona check --fix'."
-            findings=$((findings + 1))
+            echo "finding: keyless profile '${P_id}' pins core.sshCommand without being nested — it hides your global SSH setup. Run 'git persona check --fix'."
+            CF_FINDINGS=$((CF_FINDINGS + 1))
+            CF_FIXABLE=$((CF_FIXABLE + 1))
+        fi
+    done
+
+    # orphan and key hygiene, informational or manual. newline-separated:
+    # paths with spaces are ordinary data, never delimiters
+    local referenced="" one=""
+    for ((pi = 0; pi < SC_NPIF; pi++)); do
+        referenced="${referenced}${SC_PIF_PATH[$pi]}
+"
+    done
+    for conf in "${PROFILES_DIR}"/*.conf; do
+        [ -f "$conf" ] || continue
+        load_conf_valid "$conf" || continue
+        pf="${PROFILES_DIR}/${P_id}.gitconfig"
+        case "$referenced" in
+            *"$pf"*) ;;
+            *) echo "note: profile '${P_id}' has no folder rules — it only applies where you run 'git persona use'." ;;
+        esac
+        if [ -n "$P_key_file" ] && [ ! -f "$P_key_file" ]; then
+            echo "finding: profile '${P_id}' expects SSH key $P_key_file, which is missing — pushes from its repos will fail. Re-create the key or edit the profile."
+            CF_FINDINGS=$((CF_FINDINGS + 1))
         fi
     done
 
     if [ "$SC_UIF" = 1 ]; then
-        echo "note: your own include/includeIf sections are present — git-persona never reorders around them; review their order manually."
-        infos=$((infos + 1))
+        echo "note: your own include/includeIf sections are present — git-persona reorders only where no rule of yours lies between."
     fi
+
+    local findings_before=$CF_FINDINGS
 
     if [ "$fix" = 1 ]; then
-        # prune dangling includes first so normalization sorts only live rules
-        local removed_any=0
-        for d in $SC_DANGLING; do
-            remove_include_if "$d"
-            removed_any=1
-            fixed=$((fixed + 1))
-        done
-        [ "$removed_any" = 1 ] && echo "fixed: removed rules pointing at missing profile files."
+        local before_hash after_hash
+        before_hash="$(git hash-object "$GITCONFIG" 2>/dev/null || true)"
 
-        if [ "$inversion" = 1 ] || [ "$ordering" = 1 ] || [ "$fix" = 1 ]; then
-            normalize_gitconfig
+        local d2 seen_d2=""
+        for d2 in $SC_DANGLING; do
+            case " $seen_d2 " in *" $d2 "*) continue ;; esac
+            seen_d2="${seen_d2}${d2} "
+            remove_include_if "$d2"
+            echo "fixed: removed rules pointing at missing profile files."
+        done
+
+        normalize_gitconfig
+        [ -n "$NORMALIZE_NOTE" ] && echo "note: $NORMALIZE_NOTE."
+
+        sync_all_keyless
+        prune_pristine_seeds
+
+        after_hash="$(git hash-object "$GITCONFIG" 2>/dev/null || true)"
+        if [ "$before_hash" != "$after_hash" ]; then
             echo "fixed: profile rules re-sorted below the identity sections; backup of the previous file is in ${CONFIG_DIR}/gitconfig.bak"
-            [ -n "$NORMALIZE_NOTE" ] && echo "note: $NORMALIZE_NOTE."
         fi
 
-        # resync keyless profiles' sshCommand
-        for conf in "${PROFILES_DIR}"/*.conf; do
-            [ -f "$conf" ] || continue
-            load_conf_valid "$conf" || continue
-            [ -z "$P_key_file" ] || continue
-            pf="${PROFILES_DIR}/${P_id}.gitconfig"
-            [ -f "$pf" ] || continue
-            sync_keyless_ssh "$pf" "$P_base_dir"
-        done
-
-        prune_pristine_seeds
+        # verdict by what remains, not by what we attempted
+        scan_gitconfig_positions
+        check_emit_findings
+        if [ "$CF_FINDINGS" -eq 0 ]; then
+            if [ "$before_hash" = "$after_hash" ]; then
+                echo "check: no problems found."
+            else
+                echo "check: all clear after repair."
+            fi
+            return 0
+        fi
+        echo "check: $CF_FINDINGS finding(s) remain — these need manual repair."
+        return 1
     fi
 
-    if [ "$findings" -eq 0 ]; then
+    if [ "$findings_before" -eq 0 ]; then
         echo "check: no problems found."
         return 0
     fi
-    echo "check: $findings finding(s)."
+    if [ "$CF_FIXABLE" -gt 0 ]; then
+        echo "check: $findings_before problem(s); run 'git persona check --fix' to repair the mechanical ones."
+    else
+        echo "check: $findings_before problem(s) — these need manual repair."
+    fi
     return 1
 }
+
 
 cmd_current() {
     local current_dir physical_dir

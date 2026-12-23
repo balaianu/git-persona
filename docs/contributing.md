@@ -19,7 +19,10 @@ Run the full test suite:
 make test
 ```
 
-Or directly:
+This runs both suites: `tests/test_basic.sh` (the original behavior contract)
+and `tests/test_prod.sh` (the production-readiness batch). CI runs them on
+ubuntu, macOS — where the bash 3.2 compatibility requirement is real, not
+aspirational — and Alpine/musl. Or directly:
 
 ```bash
 bash tests/test_basic.sh
@@ -50,6 +53,29 @@ The test suite uses an isolated temp directory as `HOME`, so it won't touch your
 4. Run `make test` to verify
 5. Commit with a clear message
 6. Push and open a pull request
+
+## The home isolation rule
+
+Every test, repro, and manual experiment must run with a throwaway `HOME`.
+The suites create per-case temporary homes and carry a dead-man's switch that
+aborts if the test `HOME` is empty or equal to the real one. If you write a
+manual repro in your own shell, capture the real home first, set the test
+home in the same breath as creating it, and put the guard at the top:
+
+```bash
+REAL_HOME="$HOME"
+export HOME=$(mktemp -d)
+[ -n "$HOME" ] && [ "$HOME" != "$REAL_HOME" ] || exit 1
+```
+
+Never let a repro write `~/` unqualified. The tool edits identity
+configuration, so a mistake in this discipline overwrites real files with no
+backup.
+
+## Portability
+
+bash 3.2+ only: no associative arrays, no `mapfile`, no `${var,,}` case
+operations, no negative array indexing. Use the existing helpers.
 
 ## Code style
 

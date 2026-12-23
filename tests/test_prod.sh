@@ -14,12 +14,21 @@ FAIL=0
 FAILED_TESTS=()
 
 BASE="$(mktemp -d)"
+# dead-man's switch: a runaway HOME must never reach a real one
+case "$BASE" in
+    /tmp/*) ;;
+    *) echo "test BASE is not below /tmp: $BASE"; exit 9 ;;
+esac
 export GIT_CONFIG_NOSYSTEM=1
 unset XDG_CONFIG_HOME GIT_CONFIG_GLOBAL SSH_AUTH_SOCK GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
 new() {
     HOME="$(mktemp -d "$BASE/h.XXXXXX")"
     export HOME
+    case "$HOME" in
+        "$BASE"/h.*) ;;
+        *) echo "dead-man's switch: HOME is not below test BASE: $HOME"; exit 9 ;;
+    esac
     cd "$HOME" || exit 1
 }
 
@@ -131,6 +140,8 @@ if [ -n "$pos_link" ] && [ -n "$pos_sub" ] && [ "$pos_link" -lt "$pos_sub" ]; th
 else
     FAIL=$((FAIL + 1)); FAILED_TESTS+=("D4 real-depth sort"); echo "  FAIL: D4 real-depth sort order (link at $pos_link, sub at $pos_sub)"
 fi
+mkdir -p shallow/sub/r; git init -q shallow/sub/r 2>/dev/null
+ok "D4 identity resolves to deepest real rule" "SUB <sub@x.com>" "$(ident shallow/sub/r)"
 
 echo "== S1: concurrent creates keep every rule"
 new
@@ -168,6 +179,8 @@ else
 fi
 grep -q "mine.inc" ~/.gitconfig && keep=1 || keep=0
 ok "user include block preserved" "1" "$keep"
+mkdir -p w/special/r; git init -q w/special/r 2>/dev/null
+ok "user includeIf still wins in its folder" "mine@x.com" "$(git -C w/special/r config user.email 2>/dev/null)"
 
 echo "== robustness: junk base_dir in a conf never hangs check"
 new
@@ -198,6 +211,127 @@ gp check >/dev/null 2>&1
 ok "dangling include repaired" "0" "$?"
 n_rules=$(grep -c includeIf ~/.gitconfig 2>/dev/null || true)
 ok "includeIf block gone after repair" "0" "${n_rules:-0}"
+
+echo "== R1: backup holds pre-command original after one create"
+new
+printf '[user]\n\tname = Orig\n[alias]\n\tst = status\n' > ~/.gitconfig
+cp ~/.gitconfig "$BASE/orig"
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+cmp -s "$BASE/orig" ~/.config/git-persona/gitconfig.bak
+ok "R1 backup is the pre-command original" "0" "$?"
+
+echo "== R2a: include below rules setting identity is a finding"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = inc@inc\n' > ~/inc
+printf '[include]\n\tpath = ~/inc\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+out=$(gp check 2>&1); rc=$?
+ok "R2a check exits 1" "1" "$rc"
+ok_contains "R2a names the divergence" "inc@inc" "$out"
+
+echo "== R2b: mixed block (persona + user path) is a finding"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '    path = %s/extra\n' "$HOME" >> ~/.gitconfig
+printf '[user]\n\temail = x@x\n' > ~/extra
+mkdir -p w/r; git init -q w/r
+out=$(gp check 2>&1); rc=$?
+ok "R2b check exits 1" "1" "$rc"
+
+echo "== R2c: key on the header line is a finding"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user] email = late@h\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+gp check >/dev/null 2>&1
+ok "R2c check exits 1" "1" "$?"
+
+echo "== R2d: XDG author.email is a finding"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p ~/.config/git
+printf '[author]\n\temail = a@a\n' > ~/.config/git/config
+mkdir -p w/r; git init -q w/r
+gp check >/dev/null 2>&1
+ok "R2d check exits 1" "1" "$?"
+
+echo "== R2e: resolved-correct setup stays clean even with include chains"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[alias]\n\tst = status\n' > ~/harmless
+printf '[include]\n\tpath = ~/harmless\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+gp check >/dev/null 2>&1
+ok "R2e harmless include is not a finding" "0" "$?"
+
+echo "== R3: plain [include] present, nested rules still get fixed"
+new
+printf '[user]\n\tname = H\n\temail = h@h\n[include]\n\tpath = ~/.gitconfig.local\n' > ~/.gitconfig
+mkdir -p dev/work
+gp create work W w@w.com ~/dev/work --no-ssh-key >/dev/null 2>&1
+gp create pers P p@p.com ~/dev --no-ssh-key >/dev/null 2>&1
+git init -q dev/work/r
+gp check --fix >/dev/null 2>&1
+ok "R3 nested identity correct after fix" "W <w@w.com>" "$(ident dev/work/r)"
+gp check >/dev/null 2>&1
+ok "R3 check clean after fix" "0" "$?"
+
+echo "== R4a: use-folder nesting is not un-pinned by check --fix"
+new
+gp create k K k@k.com ~/dev >/dev/null 2>&1
+gp create n N n@n.com ~/n --no-ssh-key >/dev/null 2>&1
+mkdir -p dev/x
+gp use-folder n ~/dev/x >/dev/null 2>&1
+gp check --fix >/dev/null 2>&1
+ok "R4a pin survives fix" "ssh" "$(git config --file ~/.config/git-persona/profiles/n.gitconfig core.sshCommand 2>/dev/null)"
+
+echo "== R4b: keyless inner created before keyed outer gets pinned"
+new
+mkdir -p dev
+gp create n N n@n.com ~/dev/in --no-ssh-key >/dev/null 2>&1
+gp create k K k@k.com ~/dev >/dev/null 2>&1
+ok "R4b late-outer pinned" "ssh" "$(git config --file ~/.config/git-persona/profiles/n.gitconfig core.sshCommand 2>/dev/null)"
+
+echo "== R4c: folders with spaces nest correctly"
+new
+mkdir -p "My Dev/in"
+gp create k K k@k.com ~/kk >/dev/null 2>&1
+gp use-folder k "$HOME/My Dev" >/dev/null 2>&1
+gp create n N n@n.com "$HOME/My Dev/in" --no-ssh-key >/dev/null 2>&1
+ok "R4c spacey nested keyless pinned" "ssh" "$(git config --file ~/.config/git-persona/profiles/n.gitconfig core.sshCommand 2>/dev/null)"
+
+echo "== R5: idempotent even with a section after the rules"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[alias]\n\tst = status\n' >> ~/.gitconfig
+gp create v V v@v.com ~/v --no-ssh-key >/dev/null 2>&1
+gp check --fix >/dev/null 2>&1
+cp ~/.gitconfig "$BASE/r5a"
+gp check --fix >/dev/null 2>&1
+gp check --fix >/dev/null 2>&1
+cmp -s "$BASE/r5a" ~/.gitconfig
+ok "R5 repeated fix is byte-stable" "0" "$?"
+
+echo "== R6: fix on clean file prints no false fixed line and exits by what remains"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+out=$(gp check --fix 2>&1)
+case "$out" in
+    *"fixed:"*) FAIL=$((FAIL + 1)); FAILED_TESTS+=("R6 false fixed"); echo "  FAIL: R6 clean fix prints fixed: [$out]" ;;
+    *) PASS=$((PASS + 1)); echo "  PASS: R6 no false fixed line" ;;
+esac
+printf '[user]\n\temail=h@h\n' > ~/t
+grep -v "^\[user\]" ~/.gitconfig > /dev/null 2>&1 || true
+gp check --fix >/dev/null 2>&1
+gp check >/dev/null 2>&1
+ok "R6 post-fix state clean" "0" "$?"
+
+echo "== R9: inline-comment [core] is not duplicated by seeds"
+new
+printf '[user] name = H\n\temail = h@h\n[core] ; mine\n\teditor = vi\n' > ~/.gitconfig
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+ok "R9 exactly one [core]" "1" "$(grep -c '^\[core\]' ~/.gitconfig)"
 
 echo ""
 echo "============================================"

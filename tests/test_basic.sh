@@ -17,6 +17,12 @@ FAILED_TESTS=()
 
 # Temp test environment
 TEST_HOME=$(mktemp -d)
+# dead-man's switch: the test HOME must never resolve to a real one,
+# no matter how this script or the harness around it is mangled
+case "$TEST_HOME" in
+    /tmp/*) ;;
+    *) echo "dead-man's switch: TEST_HOME is not below /tmp: $TEST_HOME"; exit 9 ;;
+esac
 TEST_WORKDIR="$TEST_HOME/work"
 TEST_PERSONALDIR="$TEST_HOME/personal"
 

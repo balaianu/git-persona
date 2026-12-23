@@ -5,6 +5,19 @@ All notable changes to git-persona are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `git persona check [--fix]`: audits the setup for the ways a profile can silently lose — ordering inversions, dangling rules, missing keys, keyless SSH drift, global `author.*`/`committer.*` overrides — and verifies what git would actually resolve in every ruled folder. `--fix` repairs the mechanical cases and reports what remains.
+- `GIT_CONFIG_GLOBAL` is now honored everywhere, matching git's own behavior.
+
+### Fixed
+- A global identity written after the first profile can no longer override it: `[user]` and `[core]` are seeded at the top of the config, where git's own edits land.
+- Nested folder rules apply deterministically regardless of creation order; rules sort by real-path depth.
+- Writes to `~/.gitconfig` now take git's own lock and rename atomically, so parallel commands no longer lose rules and an interrupted write never leaves a half-written file.
+- Keyless profiles no longer inherit a keyed neighbor's SSH key, and no longer hide the user's own global `core.sshCommand` unless nested inside a keyed profile.
+- The backup of `~/.gitconfig` is the pre-command original again, and older backups rotate.
+
 ## [1.5.0] - 2026-11-27
 
 ### Added
