@@ -191,8 +191,12 @@ echo "== robustness: junk base_dir in a conf never hangs check"
 new
 gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
 printf 'id="junk"\nname="J"\nemail="j@x.com"\nbase_dir="x"\nkey_file=""\nprofile_file=""\nkey_owned="0"\n' > ~/.config/git-persona/profiles/junk.conf
-out=$(timeout 10 bash "$SCRIPT" check 2>&1)
-rc=$?
+# timeout(1) is GNU-only; a portable bounded wait: poll for exit, kill at 10s
+bash "$SCRIPT" check > ${TMPDIR:-/tmp}/gp-to.$$ 2>&1 & to_pid=$!
+to_ticks=0
+while kill -0 $to_pid 2>/dev/null && [ $to_ticks -lt 100 ]; do sleep 0.1; to_ticks=$((to_ticks + 1)); done
+if kill -0 $to_pid 2>/dev/null; then kill $to_pid 2>/dev/null; wait $to_pid 2>/dev/null; rc=99; else wait $to_pid; rc=$?; fi
+out=$(cat ${TMPDIR:-/tmp}/gp-to.$$); rm -f ${TMPDIR:-/tmp}/gp-to.$$
 if [ "$rc" -le 1 ]; then
     PASS=$((PASS + 1)); echo "  PASS: junk base_dir does not hang check"
 else
