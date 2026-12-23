@@ -414,7 +414,7 @@ echo "== T6: user include first, rules, then [user] — repairable inversion"
 new
 printf '[include]\n\tpath = ~/theme\n' > ~/.gitconfig
 gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
-sed -i '/^\[user\]$/,/^$/d' ~/.gitconfig
+sed '/^\[user\]$/,/^$/d' ~/.gitconfig > ~/.gitconfig.new && mv ~/.gitconfig.new ~/.gitconfig
 printf '[user]\n\tname = H\n\temail = h@h\n' >> ~/.gitconfig
 mkdir -p w/r; git init -q w/r
 ok "T6 setup really resolves wrong" "H <h@h>" "$(ident w/r)"
@@ -991,7 +991,7 @@ if ls ~/.config/git-persona/gitconfig.bak* >/dev/null 2>&1; then PASS=$((PASS+1)
 echo "== Z1: check reports a profile whose conf lost its name"
 new
 gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
-sed -i '/^name=/d' ~/.config/git-persona/profiles/w.conf
+sed '/^name=/d' ~/.config/git-persona/profiles/w.conf > ~/.config/git-persona/profiles/w.conf.new && mv ~/.config/git-persona/profiles/w.conf.new ~/.config/git-persona/profiles/w.conf
 out=$(gp check 2>&1)
 case "$out" in
     *"w"*"onf"*|*"amaged"*|*"incomplete"*|*"unreadable"*) PASS=$((PASS+1)); echo "  PASS: Z1 damaged conf reported" ;;
