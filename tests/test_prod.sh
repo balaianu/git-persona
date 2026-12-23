@@ -957,7 +957,7 @@ out=$(cd r && git config --local user.name 2>/dev/null || echo "")
 ok "Y1c untouched name removed" "" "$out"
 
 echo "== Y2a: uninstall removes rules when HOME has a space"
-HOME="$(mktemp -d "$BASE/h with space.XXXX")"; export HOME; cd "$HOME" || exit 1
+HOME="$(mktemp -d "$BASE/h with space.XXXXXX")"; export HOME; cd "$HOME" || exit 1
 case "$HOME" in ""|"$REAL_HOME") echo "dead-man's switch"; exit 9 ;; esac
 gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
 gp uninstall --yes </dev/null >/dev/null 2>&1
