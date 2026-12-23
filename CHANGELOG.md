@@ -4,7 +4,7 @@ All notable changes to git-persona are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-23
 
 ### Added
 - `git persona check [--fix]`: audits the setup for the ways a profile can silently lose — ordering inversions, dangling rules, missing keys, keyless SSH drift, global `author.*`/`committer.*` overrides — and verifies what git would actually resolve in every ruled folder. `--fix` repairs the mechanical cases and reports what remains.
