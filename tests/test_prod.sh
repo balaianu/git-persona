@@ -13,11 +13,13 @@ PASS=0
 FAIL=0
 FAILED_TESTS=()
 
+REAL_HOME="$HOME"
 BASE="$(mktemp -d)"
-# dead-man's switch: a runaway HOME must never reach a real one
+# dead-man's switch: a runaway HOME must never reach the real one — compared
+# against the live value, not a path prefix, because macOS puts temp folders
+# under /var/folders and TMPDIR can point anywhere
 case "$BASE" in
-    /tmp/*) ;;
-    *) echo "test BASE is not below /tmp: $BASE"; exit 9 ;;
+    ""|"$REAL_HOME"|"$REAL_HOME"/*) echo "dead-man's switch: bad test BASE: $BASE"; exit 9 ;;
 esac
 export GIT_CONFIG_NOSYSTEM=1
 unset XDG_CONFIG_HOME GIT_CONFIG_GLOBAL SSH_AUTH_SOCK GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -26,8 +28,8 @@ new() {
     HOME="$(mktemp -d "$BASE/h.XXXXXX")"
     export HOME
     case "$HOME" in
-        "$BASE"/h.*) ;;
-        *) echo "dead-man's switch: HOME is not below test BASE: $HOME"; exit 9 ;;
+        ""|"$REAL_HOME"|"$REAL_HOME"/*)
+            echo "dead-man's switch: test HOME is empty or inside the real one: $HOME"; exit 9 ;;
     esac
     cd "$HOME" || exit 1
 }
@@ -332,6 +334,132 @@ new
 printf '[user] name = H\n\temail = h@h\n[core] ; mine\n\teditor = vi\n' > ~/.gitconfig
 gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
 ok "R9 exactly one [core]" "1" "$(grep -c '^\[core\]' ~/.gitconfig)"
+
+echo "== T3: fresh HOME, check before anything"
+new
+out=$(gp check 2>&1); rc=$?
+ok "T3 fresh check exit 0" "0" "$rc"
+case "$out" in
+    *mktemp*|*"No such file"*) FAIL=$((FAIL + 1)); FAILED_TESTS+=("T3 raw error"); echo "  FAIL: T3 raw mktemp error: [$out]" ;;
+    *) PASS=$((PASS + 1)); echo "  PASS: T3 no raw errors" ;;
+esac
+ok_contains "T3 says empty state plainly" "no profiles" "$out"
+if [ -e ~/.config/git-persona ]; then
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("T3 writes config dir"); echo "  FAIL: T3 check created CONFIG_DIR in a fresh home"
+else
+    PASS=$((PASS + 1)); echo "  PASS: T3 check writes nothing"
+fi
+
+echo "== T4b: relative include below the rules"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = rel@rel\n' > local.inc
+printf '[include]\n\tpath = local.inc\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+ok "T4b setup really resolves wrong" "W <rel@rel>" "$(ident w/r)"
+out=$(gp check 2>&1); rc=$?
+ok "T4b check exit 1" "1" "$rc"
+ok_contains "T4b finding names wrong identity" "rel@rel" "$out"
+
+echo "== T4c: user rule with a slashless pattern condition"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = pat@pat\n' > p.inc
+printf '[includeIf "gitdir:w/"]\n\tpath = ~/p.inc\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+ok "T4c setup really resolves wrong" "W <pat@pat>" "$(ident w/r)"
+out=$(gp check 2>&1); rc=$?
+ok "T4c check exit 1" "1" "$rc"
+ok_contains "T4c finding names wrong identity" "pat@pat" "$out"
+
+echo "== T4d: XDG_CONFIG_HOME honored by the probe"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p x/git
+printf '[author]\n\temail = a@a\n' > x/git/config
+mkdir -p w/r; git init -q w/r
+gotx=$(XDG_CONFIG_HOME=$HOME/x ident w/r)
+ok "T4d setup really resolves wrong" "W <a@a>" "$gotx"
+out=$(XDG_CONFIG_HOME=$HOME/x gp check 2>&1); rc=$?
+ok "T4d check exit 1" "1" "$rc"
+ok_contains "T4d finding names wrong identity" "a@a" "$out"
+
+echo "== T4e: GIT_CONFIG_GLOBAL set — XDG file must not count"
+new
+export GIT_CONFIG_GLOBAL=$HOME/alt
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p ~/.config/git
+printf '[author]\n\temail = a@a\n' > ~/.config/git/config
+mkdir -p w/r; git init -q w/r
+ok "T4e setup really clean" "W <w@w.com>" "$(ident w/r)"
+out=$(gp check 2>&1)
+ok_contains "T4e no false alarm" "no problems" "$out"
+unset GIT_CONFIG_GLOBAL
+
+echo "== T5: dangling repair with a space in HOME"
+new
+mkdir "$HOME/a b"; export HOME="$HOME/a b"; cd "$HOME"
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+gp create v V v@v.com ~/v --no-ssh-key >/dev/null 2>&1
+rm ~/.config/git-persona/profiles/w.gitconfig
+gp check --fix >/dev/null 2>&1
+ok "T5 dangling rule removed" "1" "$(grep -c includeIf ~/.gitconfig)"
+if git config --file ~/.gitconfig --get-regexp includeIf 2>/dev/null | grep -q "w.gitconfig"; then
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("T5 dangling remains"); echo "  FAIL: T5 dangling rule survived repair"
+else
+    PASS=$((PASS + 1)); echo "  PASS: T5 no dangling remains"
+fi
+
+echo "== T6: user include first, rules, then [user] — repairable inversion"
+new
+printf '[include]\n\tpath = ~/theme\n' > ~/.gitconfig
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+sed -i '/^\[user\]$/,/^$/d' ~/.gitconfig
+printf '[user]\n\tname = H\n\temail = h@h\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+ok "T6 setup really resolves wrong" "H <h@h>" "$(ident w/r)"
+gp check --fix >/dev/null 2>&1
+ok "T6 repair restores profile identity" "W <w@w.com>" "$(ident w/r)"
+
+echo "== T7: rapid creates never lose the pre-command backup"
+new
+printf '[user]\n\tname = Orig\n' > ~/.gitconfig
+for i in 1 2 3; do gp create p$i N p$i@x.com ~/p$i --no-ssh-key >/dev/null 2>&1; done
+ok_contains "T7 backup holds the user original" "Orig" "$(cat ~/.config/git-persona/gitconfig.bak 2>/dev/null)"
+
+echo "== T8: speed with 20 profiles"
+new
+for i in $(seq 20); do gp create p$i N p$i@x.com ~/p$i --no-ssh-key >/dev/null 2>&1; done
+start=$(date +%s%N 2>/dev/null || echo 0)
+gp check >/dev/null 2>&1
+end=$(date +%s%N 2>/dev/null || echo 0)
+if [ "$start" != 0 ]; then
+    elapsed=$(( (end - start) / 1000000 ))
+    if [ "$elapsed" -lt 5000 ]; then
+        PASS=$((PASS + 1)); echo "  PASS: T8 check under 5s with 20 profiles (${elapsed}ms)"
+    else
+        FAIL=$((FAIL + 1)); FAILED_TESTS+=("T8 slow"); echo "  FAIL: T8 check took ${elapsed}ms with 20 profiles"
+    fi
+fi
+
+echo "== T9: GIT_CONFIG_GLOBAL=/dev/null is refused, never renamed over"
+new
+out=$(GIT_CONFIG_GLOBAL=/dev/null gp create w W w@w.com ~/w --no-ssh-key 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && [ -c /dev/null ]; then
+    PASS=$((PASS + 1)); echo "  PASS: T9 /dev/null refused and intact"
+else
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("T9 dev null"); echo "  FAIL: T9 rc=$rc out=[$out]"
+fi
+
+echo "== T11: fix output never prints the same finding twice"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = rel@rel\n' > local.inc
+printf '[include]\n\tpath = ~/local.inc\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+out=$(gp check --fix 2>&1)
+dups=$(printf '%s\n' "$out" | grep '^finding:' | sort | uniq -d)
+ok "T11 no duplicated findings" "" "$dups"
 
 echo ""
 echo "============================================"

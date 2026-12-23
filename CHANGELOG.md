@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `GIT_CONFIG_GLOBAL` is now honored everywhere, matching git's own behavior.
 
 ### Fixed
+- `check` no longer crashes in a fresh home, never writes state directories to audit, and reports exit code 2 when the audit itself cannot run. Its probe now mirrors git's real source semantics — `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL` precedence, relative include paths, slashless `gitdir` patterns — and says honestly when a rule cannot be fully verified instead of claiming "no problems found".
+- A relative include path below the rules, a slashless-pattern user rule, and XDG author overrides are now detected as the identity hazards they are.
+- Repairs no longer fail or destroy rules when the home path contains spaces, and no longer lose the pre-command backup when two commands run inside one second.
+- Writes refuse a target that is not a regular file, so `GIT_CONFIG_GLOBAL=/dev/null` can never be renamed over.
+- `check` and `create` with many profiles are about twenty times faster: the rule structure of the config is parsed once per command instead of once per folder.
 - A global identity written after the first profile can no longer override it: `[user]` and `[core]` are seeded at the top of the config, where git's own edits land.
 - Nested folder rules apply deterministically regardless of creation order; rules sort by real-path depth.
 - Writes to `~/.gitconfig` now take git's own lock and rename atomically, so parallel commands no longer lose rules and an interrupted write never leaves a half-written file.

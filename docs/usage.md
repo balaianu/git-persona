@@ -116,6 +116,25 @@ git persona current
 
 If inside a git repo, it reads the effective git config and matches it to a profile. If not in a git repo, it checks if the current directory is under any profile's base directory.
 
+### `check`
+
+Audit the setup for the ways a profile can silently lose: ordering inversions,
+dangling rules, missing keys, keyless SSH drift, and global `author.*` /
+`committer.*` overrides. The audit asks git what identity actually resolves in
+every ruled folder rather than inferring from file positions.
+
+```bash
+git persona check
+git persona check --fix
+```
+
+`--fix` repairs the mechanical cases (rule ordering, dangling rules, keyless
+SSH drift) and reports what remains for manual repair. Repairs never cross
+your own `include`/`includeIf` sections.
+
+Exit codes: 0 — no problems found; 1 — findings remain (the output says whether
+`--fix` can repair them); 2 — the audit itself could not run.
+
 ### `version`
 
 Show the installed version.
