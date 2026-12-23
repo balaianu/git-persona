@@ -13,8 +13,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - `current` now judges what git actually resolves in the repo — `git var` author and committer, environment variables, repo config and includes — and no longer trusts an SSH command match alone. It exits nonzero on divergence: 1 when a profile applies but the resolved identity or SSH command differs, 2 when no profile applies. It used to exit 0 in every case; scripts and hooks can now rely on it.
+- The README was rewritten around install, two profiles, and verification, with honest limits and troubleshooting; the full command reference lives in `docs/usage.md`.
+- The installer downloads the latest release rather than the moving `main` branch, verifies the payload against the release tag, and is wrapped so a truncated download can never execute a partial script.
+- Generated keys still have no passphrase by default, and the output now says so plainly, pointing at `--ssh-passphrase` and `ssh-keygen -p`.
+
+### Added
+- `git persona edit` — change a profile's name or email while keeping ruled folders and key ownership.
+- `git persona unassign` — remove one folder rule from a profile.
+- `git persona unuse` — undo `use` in a repo.
+- `git persona uninstall [--yes]` — remove all rules, seeds and profiles while keeping SSH keys; lists what will go and asks first.
+- `create --ssh-passphrase` — let ssh-keygen prompt for a passphrase instead of generating a keyless one.
+- `list` now shows every folder a profile rules, not just its base directory.
+- Symlinked base folders are covered on both the link path and the real path automatically.
+- Per-command `--help`, strict argument checking for no-argument commands, a warning for implausible emails, refusal of `<`/`>` in names and emails (git strips them, so such identities could never verify), a git 2.13 version floor, and a clear error when ssh-keygen is missing.
+- SECURITY.md with private reporting instructions; shellcheck runs in CI.
 
 ### Fixed
+- `use` inside a folder ruled for another profile is correctly reported as the deliberate pin it is, not a fault; the pin is then the identity `current` verifies against.
+- A user's own includeIf for the same folder can no longer hide the profile rule from `current`, and wrong identities in that shape are reported as divergences, not as "no profile applies".
+- Linked worktrees are judged by the repository's location, as git itself resolves them, with an explanation when the working tree's folder expectation cannot apply.
+- GIT_SSH_COMMAND overrides are reported as SSH divergences, like the identity variables already were.
+- `use` now says when it clears a repo's previous core.sshCommand, and `delete` warns that use-pinned repos keep their stale identity.
 - `check` no longer crashes in a fresh home, never writes state directories to audit, and reports exit code 2 when the audit itself cannot run. Its probe now mirrors git's real source semantics — `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL` precedence, relative include paths, slashless `gitdir` patterns — and says honestly when a rule cannot be fully verified instead of claiming "no problems found".
 - A relative include path below the rules, a slashless-pattern user rule, and XDG author overrides are now detected as the identity hazards they are.
 - Repairs no longer fail or destroy rules when the home path contains spaces, and no longer lose the pre-command backup when two commands run inside one second.

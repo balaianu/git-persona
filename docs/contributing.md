@@ -96,3 +96,11 @@ Open an issue on GitHub with:
 - OpenSSH version (`ssh -V`)
 - The exact command you ran
 - The output or error you got
+
+## Linting
+
+CI runs [shellcheck](https://www.shellcheck.net/) at warning severity on
+`src/git-persona`. Run it before submitting — the tree is clean today and
+should stay that way. Where a warning is wrong by design (the script parses
+tilde strings as data, for instance), prefer a targeted file-level disable
+with a comment explaining why over contorting correct code.

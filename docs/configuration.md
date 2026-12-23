@@ -86,7 +86,7 @@ Git's `includeIf` directive applies a config file only when the current reposito
 
 Directories whose path contains `"`, `\`, `*`, `?` or `[` are rejected, because those characters change how `gitdir:` matches.
 
-The `gitdir:` pattern matches any git repo whose working tree is under the given directory. The trailing `/` is important — it ensures subdirectories are matched.
+The `gitdir:` pattern matches by the location of the repository (its `.git` directory), not the working tree. For ordinary repos they are the same place. A linked worktree follows its main repository's location: a worktree inside the folder whose main repo lives elsewhere is NOT covered, and a worktree outside the folder whose main repo lives inside IS covered. Pin those repos directly with `git persona use`. The trailing `/` is important — it ensures subdirectories are matched.
 
 When you run `git config user.email` inside a repo under `~/dev/work/`, Git checks the `includeIf` rules, finds a match, loads `work.gitconfig`, and returns `work@example.com`.
 
@@ -112,17 +112,16 @@ make install PREFIX=/usr/local
 
 ## Removing all data
 
-To remove everything `git-persona` has created:
-
 ```bash
-git-persona delete work
-git-persona delete personal
-# ... repeat for all profiles
-
-rm -rf ~/.config/git-persona
+git persona uninstall
 ```
 
-Then manually remove any `includeIf` entries from `~/.gitconfig` that reference `git-persona` profile files.
+One command removes every folder rule from `~/.gitconfig`, the seeded
+sections if still pristine, and all profiles — listing what will go and
+asking first. SSH keys are kept deliberately. Removing the data directory by
+hand instead is a hazard: the includeIf rules stay behind, git silently
+ignores the missing files, and every repo falls back to the global identity
+with no error.
 
 ## Dependencies
 
@@ -133,3 +132,17 @@ Then manually remove any `includeIf` entries from `~/.gitconfig` that reference 
 - **openssh** — for `ssh-keygen` to generate SSH keys
 
 No Python, no jq, no sed, no extra packages needed. Works on any Linux (including Alpine) and macOS.
+
+## Commit signing
+
+git-persona does not manage commit signing. A global `user.signingkey` stays
+active in every profile, which links the identities the tool keeps apart: a
+work commit signed with the personal key names its owner either way.
+
+To sign differently per profile, use your own `includeIf` blocks placed after
+the persona rules in `~/.gitconfig` — git-persona never reorders user-owned
+sections across its own. Inside the included file set `user.signingkey` (and
+`commit.gpgsign` if it is off globally). The folder rules in effect for a
+repo are exactly what `git persona check` and `git persona current` audit, so
+a signing override that changes the commit identity is reported, while one
+that only changes the key is not.

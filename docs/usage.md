@@ -106,6 +106,38 @@ Example:
 git persona use-folder work ~/projects/client-a
 ```
 
+### `edit`
+
+Change a profile's name or email while keeping everything else — folders ruled by `use-folder`, key ownership, the keys themselves.
+
+```bash
+git persona edit work --email=new-address@example.com
+git persona edit work --name="New Display Name" --email=new@example.com
+```
+
+Repos already pinned with `use` keep their copied old values — rerun `git persona use <id>` inside them to refresh.
+
+### `unuse`
+
+Remove a pinned identity from the current repository, so folder rules govern it again.
+
+```bash
+cd ~/some-repo
+git persona unuse
+```
+
+Values that predated the pin cannot be restored — git-persona does not record what `use` overwrote.
+
+### `unassign`
+
+Remove one folder rule from a profile.
+
+```bash
+git persona unassign work ~/projects/ex-client
+```
+
+Unassigning the profile's own base directory leaves it applying nowhere until you `use-folder` again.
+
 ### `current`
 
 Show which profile applies to the current directory.
@@ -123,6 +155,17 @@ names the source file or environment variable.
 Exit codes: 0 — the profile that applies here is what git will really use (or,
 outside a repo, a profile would apply); 1 — a profile applies but the resolved
 identity or SSH command diverges from it; 2 — no profile applies here.
+
+### `uninstall`
+
+Remove every trace of git-persona from your git configuration: all folder rules in `~/.gitconfig`, the seeded sections if still pristine, and all profiles. SSH keys are **kept** — removing them is your deliberate choice.
+
+```bash
+git persona uninstall          # lists what will go and asks first
+git persona uninstall --yes    # non-interactive
+```
+
+The binary itself is removed separately (`rm ~/.local/bin/git-persona` or `make uninstall`).
 
 ### `check`
 

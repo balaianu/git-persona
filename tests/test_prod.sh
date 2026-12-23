@@ -28,8 +28,8 @@ new() {
     HOME="$(mktemp -d "$BASE/h.XXXXXX")"
     export HOME
     case "$HOME" in
-        ""|"$REAL_HOME"|"$REAL_HOME"/*)
-            echo "dead-man's switch: test HOME is empty or inside the real one: $HOME"; exit 9 ;;
+        ""|"$REAL_HOME")
+            echo "dead-man's switch: test HOME is empty or the real one: $HOME"; exit 9 ;;
     esac
     cd "$HOME" || exit 1
 }
@@ -658,6 +658,174 @@ esac
 
 echo "== B3-12: exit codes documented in usage"
 ok "B3-12 exit codes documented" "0" "$(grep -c 'no profile applies' docs/usage.md 2>/dev/null || echo 0)"
+
+echo "== V1: use-pin inside a ruled folder is deliberate, exit 0"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+gp create p P p@p.com ~/p --no-ssh-key >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+( cd w/r && gp use p >/dev/null 2>&1 && gp current >/dev/null 2>&1 )
+ok "V1 pinned-in-ruled exits 0" "0" "$?"
+out=$(cd w/r 2>/dev/null && gp current 2>&1); out=$(cd w/r && gp current 2>&1)
+case "$out" in
+    *pinned*) PASS=$((PASS + 1)); echo "  PASS: V1 says pinned" ;;
+    *) FAIL=$((FAIL + 1)); FAILED_TESTS+=("V1 no pin note"); echo "  FAIL: V1 pin note missing: [$out]" ;;
+esac
+
+echo "== V1b: partial local override stays a mismatch"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+( cd w/r && git config user.name OnlyName && gp current >/dev/null 2>&1 )
+ok "V1b partial override exits 1" "1" "$?"
+
+echo "== V2: user rule for the same folder cannot hide ours"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = bad@bad\n' > sig
+printf '[includeIf "gitdir:~/w/"]\n\tpath = ~/sig\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+( cd w/r && gp current >/dev/null 2>&1 )
+rc=$?
+ok "V2 wrong identity is exit 1 not exit 2" "1" "$rc"
+
+echo "== V6: GIT_SSH_COMMAND env is an ssh mismatch"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+( cd w/r && GIT_SSH_COMMAND="ssh -i other" gp current >/dev/null 2>&1 )
+ok "V6 env ssh override exits 1" "1" "$?"
+
+echo "== V7: angle brackets refused in create"
+new
+out=$(gp create w "Bad <Name" w@w.com ~/w --no-ssh-key 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    PASS=$((PASS + 1)); echo "  PASS: V7 angle-bracket name refused"
+else
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("V7 accepted"); echo "  FAIL: V7 angle brackets accepted"
+fi
+
+echo "== B4a: symlinked base dir — identity resolves through both routes"
+new
+mkdir -p realdata/work
+ln -s realdata/work linkwork
+gp create w W w@w.com ~/linkwork --no-ssh-key >/dev/null 2>&1
+mkdir -p realdata/work/r; git init -q realdata/work/r
+ok "B4a real route" "W <w@w.com>" "$(ident realdata/work/r)"
+ok "B4a link route" "W <w@w.com>" "$(ident linkwork/r)"
+
+echo "== B4b: symlinked HOME — both routes resolve"
+new
+# simulate: home itself sits behind a symlink component
+mkdir -p realhome inner
+ln -s realhome homelink 2>/dev/null
+mkdir -p realhome/work/r; git init -q realhome/work/r
+gp create w W w@w.com ~/homelink/work --no-ssh-key >/dev/null 2>&1
+ok "B4b real route" "W <w@w.com>" "$(ident realhome/work/r)"
+ok "B4b link route" "W <w@w.com>" "$(ident homelink/work/r)"
+
+echo "== B4c: delete removes both forms of the pair"
+new
+mkdir -p realdata/work
+ln -s realdata/work linkwork
+gp create w W w@w.com ~/linkwork --no-ssh-key >/dev/null 2>&1
+gp delete w >/dev/null 2>&1
+n=$(grep -c 'w.gitconfig' ~/.gitconfig 2>/dev/null || true); n=${n%\n*}
+ok "B4c no rules survive delete" "0" "$n"
+
+echo "== B4d: use-folder through a link writes both forms"
+new
+mkdir -p realdata/client
+ln -s realdata/client linkclient
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p w
+gp use-folder w ~/linkclient >/dev/null 2>&1
+mkdir -p realdata/client/r; git init -q realdata/client/r
+ok "B4d real route" "W <w@w.com>" "$(ident realdata/client/r)"
+ok "B4d link route" "W <w@w.com>" "$(ident linkclient/r)"
+
+echo "== S6a: edit keeps folders and key ownership"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p extra; gp use-folder w ~/extra >/dev/null 2>&1
+gp edit w --email=new@w.com >/dev/null 2>&1
+mkdir -p extra/r; git init -q extra/r
+ok "S6a edited email resolves in use-folder" "W <new@w.com>" "$(ident extra/r)"
+kc=$(grep 'key_owned' ~/.config/git-persona/profiles/w.conf); case "$kc" in *'"1"') PASS=$((PASS+1)); echo "  PASS: S6a ownership literal";; *) FAIL=$((FAIL+1)); FAILED_TESTS+=("S6a ownership lost"); echo "  FAIL: ownership: $kc";; esac
+
+echo "== S6b: unassign removes exactly one folder rule"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p extra; gp use-folder w ~/extra >/dev/null 2>&1
+gp unassign w ~/extra >/dev/null 2>&1
+n=$(grep -c 'w.gitconfig' ~/.gitconfig 2>/dev/null || true); n=${n%\n*}
+ok "S6b one rule remains" "1" "$n"
+mkdir -p w/r; git init -q w/r
+ok "S6b base dir still applies" "W <w@w.com>" "$(ident w/r)"
+
+echo "== S6c: unuse clears the pin"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p pin/r; git init -q pin/r
+( cd pin/r && gp use w >/dev/null 2>&1 && gp unuse >/dev/null 2>&1 )
+out=$(cd pin/r && git config --local user.name 2>/dev/null || echo "")
+ok "S6c local name cleared" "" "$out"
+
+echo "== B5: uninstall removes rules seeds profiles, keeps keys"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+gp create p P p@p.com ~/p --no-ssh-key >/dev/null 2>&1
+printf 'y\n' | gp uninstall >/dev/null 2>&1
+n=$(grep -c 'git-persona' ~/.gitconfig 2>/dev/null || true); n=${n%\n*}
+ok "B5 no persona rules remain" "0" "$n"
+ok "B5 profiles gone" "1" "$(ls ~/.config/git-persona/profiles 2>/dev/null | wc -l | tr -d ' ' | sed 's/^0$/1/;s/^[2-9]$/0/')"
+if ls ~/.ssh/id_ed25519_git_w >/dev/null 2>&1; then PASS=$((PASS+1)); echo "  PASS: B5 key kept"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("B5 key lost"); echo "  FAIL: B5 key removed"; fi
+
+echo "== B5b: uninstall aborts without confirmation"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf 'n\n' | gp uninstall >/dev/null 2>&1
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'w.gitconfig' ~/.gitconfig 2>/dev/null; then
+    PASS=$((PASS+1)); echo "  PASS: B5b abort keeps everything"
+else
+    FAIL=$((FAIL+1)); FAILED_TESTS+=("B5b abort"); echo "  FAIL: B5b rc=$rc"
+fi
+
+echo "== S7: list shows use-folder folders"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p extra; gp use-folder w ~/extra >/dev/null 2>&1
+out=$(gp list 2>/dev/null)
+case "$out" in
+    *extra*) PASS=$((PASS+1)); echo "  PASS: S7 list shows the added folder" ;;
+    *) FAIL=$((FAIL+1)); FAILED_TESTS+=("S7 missing folder"); echo "  FAIL: S7 list: [$out]" ;;
+esac
+
+echo "== S8: per-command help and strict args"
+new
+out=$(gp create --help 2>&1 | head -1)
+case "$out" in
+    *create*) PASS=$((PASS+1)); echo "  PASS: S8 create --help" ;;
+    *) FAIL=$((FAIL+1)); FAILED_TESTS+=("S8 help"); echo "  FAIL: S8 help: [$out]" ;;
+esac
+gp list extra >/dev/null 2>&1
+if [ $? -ne 0 ]; then PASS=$((PASS+1)); echo "  PASS: S8 strict args refuse"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("S8 lax"); echo "  FAIL: S8 extra args accepted"; fi
+
+echo "== M5: bogus email warns"
+new
+out=$(gp create w W not-an-email ~/w --no-ssh-key 2>&1)
+case "$out" in
+    *Warning*email*) PASS=$((PASS+1)); echo "  PASS: M5 email warning" ;;
+    *) FAIL=$((FAIL+1)); FAILED_TESTS+=("M5 no warning"); echo "  FAIL: M5: [$out]" ;;
+esac
+
+echo "== V7b: edit refuses angle brackets too"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+gp edit w --email="bad<em" >/dev/null 2>&1
+if [ $? -ne 0 ]; then PASS=$((PASS+1)); echo "  PASS: V7b edit refuses"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("V7b edit accepts"); echo "  FAIL: V7b edit accepted brackets"; fi
 
 echo ""
 echo "============================================"

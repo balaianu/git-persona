@@ -16,13 +16,19 @@ update: $(BINDIR)
 	@echo "Updating git-persona at $(TARGET)..."
 	@cp $(SCRIPT) $(TARGET)
 	@chmod +x $(TARGET)
-	@echo "Done. Updated to: $$(git-persona version)"
+	@if command -v git-persona >/dev/null 2>&1; then \
+		echo "Done. Updated to: $$(git-persona version)"; \
+	else \
+		echo "Done. Updated $(TARGET) — note: 'git-persona' is not on your PATH."; \
+	fi
 
 uninstall:
-	@echo "Uninstalling git-persona from $(TARGET)..."
+	@echo "Removing the git-persona binary from $(TARGET)..."
+	@echo "Run 'git persona uninstall' FIRST if you want the folder rules and"
+	@echo "profiles removed too — doing it after this step needs a fresh copy."
 	@rm -f $(TARGET)
-	@echo "Done. Profile data in ~/.config/git-persona was not removed."
-	@echo "To remove all profile data manually: rm -rf ~/.config/git-persona"
+	@echo "Done. Rules and profiles are untouched: without 'git persona uninstall'"
+	@echo "they keep applying, and the included files silently go missing."
 
 $(BINDIR):
 	@mkdir -p $(BINDIR)

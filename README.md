@@ -10,351 +10,96 @@
 [![Bash](https://img.shields.io/badge/bash-3.2%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Buy Me A Coffee](https://img.shields.io/badge/☕-Buy%20Me%20A%20Coffee-yellow)](https://buymeacoffee.com/balaianu)
 
----
-
-## The problem
-
-You have a work GitHub account and a personal GitHub account. You clone repos into different folders. But every now and then, you commit to a personal repo with your work email — or worse, commit to a work repo with your personal email. Now your commit history is wrong, and fixing it means rewriting history.
-
-Managing this manually is error-prone:
-
-```bash
-git config user.name "Work Name"
-git config user.email work@example.com
-git config core.sshCommand "ssh -i ~/.ssh/id_ed25519_work"
-# ... repeat for every single repo
-```
-
-## The solution
-
-`git-persona` creates identity profiles and wires them up to folders. Any repo under a profile's folder **automatically** uses the right name, email, and SSH key. No per-repo config needed.
-
-```bash
-git persona create work "Work Name" work@example.com ~/dev/work
-git persona create personal "Personal Name" personal@example.com ~/dev/personal
-```
-
-Now every repo under `~/dev/work/` uses your work identity. Every repo under `~/dev/personal/` uses your personal identity. Done.
-
-## Features
-
-- Automatic identity switching using Git's native `includeIf`
-- Automatic SSH key generation per profile
-- Per-repository profile overrides
-- Current profile detection
-- Native Git subcommand (`git persona`)
-- Zero runtime dependencies (pure Bash)
-- Linux, macOS, and WSL support
-
-## Table of contents
-
-- [Requirements](#requirements)
-- [Compatibility](#compatibility)
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Command reference](#command-reference)
-- [How it works](#how-it-works)
-- [File locations](#file-locations)
-- [Testing](#testing)
-- [Changelog](#changelog)
-- [Contributing](#contributing)
-- [License](#license)
-- [Support](#support)
-
-## Requirements
-
-- Bash 3.2+
-- Git 2.13+ (for `includeIf` support)
-- OpenSSH (for `ssh-keygen`)
-
-## Compatibility
-
-| Platform | Status | Notes |
-|---|---|---|
-| Linux (Ubuntu, Debian, Fedora, Arch, etc.) | ✅ Fully supported | |
-| Alpine Linux | ✅ Fully supported | Pure bash, no GNU sed needed |
-| macOS | ✅ Fully supported | Uses built-in bash (or Homebrew bash 5+) |
-| Windows (WSL) | ✅ Fully supported | Same as Linux |
-| Windows (Git Bash) | ⚠️ Expected to work (untested) | Comes with Git for Windows. See note below |
-| Windows (PowerShell/cmd) | ❌ Not supported | Use Git Bash or WSL |
-
-**Windows with Git Bash:** Expected to work but not yet tested. Git for Windows includes a full bash environment with `ssh-keygen` and all required tools. There may be a path format mismatch between Git Bash's MSYS-style paths (`/c/Users/...`) and what Git's `includeIf` expects on Windows. Install via the one-liner from a Git Bash terminal. If you test it, please open an issue with your results.
-
-## Installation
-
-### One-liner (recommended)
+## Install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/balaianu/git-persona/main/install.sh | bash
 ```
 
-Downloads the script and installs it to `~/.local/bin/git-persona`. No cloning required.
+The installer downloads the **latest release** (not the moving `main` branch) into `~/.local/bin`, verifies it before replacing anything, and prints PATH instructions if needed. Pin a specific release with `GIT_PERSONA_REF=vX.Y.Z`.
 
-### From source
+From source instead: `git clone` this repo, then `make install`.
 
-```bash
-git clone https://github.com/balaianu/git-persona.git
-cd git-persona
-make install
-```
-
-This installs `git-persona` to `~/.local/bin/` by default. Make sure that directory is in your `PATH`:
-
-```bash
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
-source ~/.bashrc
-```
-
-### Custom install location
-
-```bash
-make install PREFIX=/usr/local
-```
-
-## Update
-
-```bash
-cd git-persona
-git pull
-make update
-```
-
-## Uninstall
-
-```bash
-cd git-persona
-make uninstall
-```
-
-This removes the script from `~/.local/bin/`. Profile data in `~/.config/git-persona/` is not removed. To remove all profile data:
-
-```bash
-rm -rf ~/.config/git-persona
-```
-
-## Quick Start
-
-Create two identities:
+## Two profiles, sixty seconds
 
 ```bash
 git persona create work "Work Name" work@example.com ~/dev/work
 git persona create personal "Personal Name" personal@example.com ~/dev/personal
 ```
 
-Add the printed SSH public keys to the corresponding GitHub accounts, then clone repos into the matching folders. Every repo under `~/dev/work/` automatically uses your work identity; every repo under `~/dev/personal/` uses your personal one.
+Each command generates an SSH key, wires a folder rule into `~/.gitconfig`, and prints the public key. Add each key to the corresponding account on your Git host — GitHub, GitLab, Bitbucket, or anywhere else SSH keys are used — then test it with `ssh -T git@<host>`.
 
-Verify the active profile:
+Every repo under `~/dev/work/` now commits as work. Every repo under `~/dev/personal/` commits as personal. Nothing else to configure, per repo, ever again.
 
-```bash
-git persona current
-```
-
-List configured profiles:
+## Verify
 
 ```bash
-git persona list
+cd ~/dev/work/some-repo
+git persona check      # audits the whole setup, exits nonzero on hazards
+git persona current    # what git will actually commit as, right here
 ```
 
-Apply a profile manually to the current repository:
+`current` judges what git really resolves in the repo — environment variables, repo config and includes included — never just what the profile claims. It exits 0 when the right identity is in effect, 1 when a profile applies but something diverges, 2 when no profile applies — so it works in hooks and scripts.
 
-```bash
-git persona use work
-```
+**Already a user upgrading?** Run `git persona check` once — ordering hazards in existing setups repair themselves with `git persona check --fix`.
 
-See the [Command reference](#command-reference) below for all commands and flags.
+## Why not plain includeIf?
 
-## Command reference
+Git's `includeIf` can do the folder switching by hand — and git-persona is exactly that underneath, no magic. What it adds is the part you would otherwise never audit: rules sorted so nested folders resolve correctly, protection against your own later `git config --global` silently overriding every profile, one SSH key per identity wired end-to-end, symlinked paths covered on both routes, and `check` — an audit that asks git what it will really do instead of assuming the file is right.
 
-Since the script is named `git-persona`, Git automatically recognizes it as a subcommand. Both forms work identically:
+## Commands at a glance
 
-```bash
-git persona create work "Name" work@example.com ~/dev/work   # recommended
-git-persona create work "Name" work@example.com ~/dev/work   # also works
-```
-
-### Create a profile
-
-```bash
-git persona create work "Work Name" work@example.com ~/dev/work
-```
-
-This will:
-1. Generate an SSH key at `~/.ssh/id_ed25519_git_work`
-2. Create a profile config at `~/.config/git-persona/profiles/work.gitconfig`
-3. Add an `includeIf` rule to `~/.gitconfig` for `~/dev/work/`
-4. Print the public key for you to add to GitHub
-
-Add the printed public key to your GitHub account under **Settings > SSH and GPG keys**.
-
-To skip SSH key generation (e.g. if you already have a key or use HTTPS):
-
-```bash
-git persona create work "Work Name" work@example.com ~/dev/work --no-ssh-key
-```
-
-The profile will only set `user.name` and `user.email`, without `core.sshCommand`.
-
-### List profiles
-
-```bash
-git persona list
-```
-
-```
-Profiles:
-  work
-    name:     Work Name
-    email:    work@example.com
-    base_dir: /home/user/dev/work
-    key:      /home/user/.ssh/id_ed25519_git_work
-  personal
-    name:     Personal Name
-    email:    personal@example.com
-    base_dir: /home/user/dev/personal
-    key:      /home/user/.ssh/id_ed25519_git_personal
-```
-
-### Apply a profile to the current repo
-
-```bash
-cd ~/some-repo
-git persona use work
-```
-
-### Apply a profile to a folder
-
-```bash
-git persona use-folder work ~/projects/client-a
-```
-
-Any git repo under `~/projects/client-a/` will automatically use the `work` profile.
-
-### Show the current profile
-
-```bash
-git persona current
-```
-
-```
-Current profile: work
-  name:  Work Name
-  email: work@example.com
-  key:   /home/user/.ssh/id_ed25519_git_work
-```
-
-### Print the agent manual
-
-```bash
-git persona skill
-```
-
-Prints a manual written for AI agents: the rules an agent must follow when working in a git-persona environment, the command surface, and diagnostics. The manual is embedded in the script itself, so every install self-documents at exactly the version installed — point your agent at `git persona skill` and it gets ground truth for the version you run.
-
-### Delete a profile
-
-```bash
-git persona delete work
-```
-
-This removes the profile config and `includeIf` entries. By default, the SSH key is **kept** — deleting it could break access to remote repos if the key is in use. The base directory is not removed.
-
-To also remove the SSH key pair:
-
-```bash
-git persona delete work --with-keys
-```
-
-### Show version
-
-```bash
-git persona version
-```
-
-## How it works
-
-`git-persona` uses Git's built-in `includeIf` directive to apply different configs based on directory paths.
-
-When you create a profile, it generates:
-
-```
-~/.config/git-persona/
-  profiles/
-    work.conf               # profile metadata (key=value)
-    work.gitconfig          # profile-specific git config
-    personal.conf           # profile metadata (key=value)
-    personal.gitconfig      # profile-specific git config
-```
-
-And adds to `~/.gitconfig`:
-
-```ini
-[includeIf "gitdir:/home/user/dev/work/"]
-    path = /home/user/.config/git-persona/profiles/work.gitconfig
-
-[includeIf "gitdir:/home/user/dev/personal/"]
-    path = /home/user/.config/git-persona/profiles/personal.gitconfig
-```
-
-Each profile config sets `user.name`, `user.email`, and `core.sshCommand`:
-
-```ini
-[user]
-    name = Work Name
-    email = work@example.com
-[core]
-    sshCommand = ssh -i '/home/user/.ssh/id_ed25519_git_work' -o IdentitiesOnly=yes
-```
-
-So any repo under `~/dev/work/` automatically uses the work identity and SSH key. No per-repo config needed.
-
-## File locations
-
-| Path | Purpose |
+| Command | What it does |
 |---|---|
-| `~/.local/bin/git-persona` | The script |
-| `~/.config/git-persona/profiles/<id>.conf` | Per-profile metadata (key=value) |
-| `~/.config/git-persona/profiles/<id>.gitconfig` | Per-profile Git config |
-| `~/.ssh/id_ed25519_git_<id>` | Per-profile SSH key |
-| `~/.gitconfig` | Modified with `includeIf` entries |
+| `create <id> <name> <email> [dir]` | New profile + SSH key + folder rule |
+| `list` | All profiles with every folder they rule |
+| `edit <id> [--name=] [--email=]` | Change identity, keeping folders and key ownership |
+| `delete <id> [--with-keys]` | Remove a profile and its rules (keys kept by default) |
+| `use <id>` | Pin a profile into the current repo, above folder rules |
+| `unuse` | Remove a pin from the current repo |
+| `use-folder <id> <dir>` | Rule an additional folder |
+| `unassign <id> <dir>` | Remove one folder rule |
+| `current` | What git really commits as here — exits 0/1/2 |
+| `check [--fix]` | Audit everything; repair the mechanical cases |
+| `uninstall [--yes]` | Remove all rules, seeds and profiles (keys kept) |
+| `skill` | The manual for AI agents, embedded at exactly this version |
 
-## Testing
+The full reference with every flag: [docs/usage.md](docs/usage.md). How the wiring works under the hood: [docs/configuration.md](docs/configuration.md).
+
+## Honest limits
+
+- **Nested folders**: a profile folder inside another works — the deeper rule wins — but a keyless profile nested in a keyed one needs its explicit SSH neutralization, which `check` audits.
+- **Linked worktrees and submodules** follow the repository's location, not the working tree's — that is git's own rule. A worktree whose main repo lives outside the covered folder is not covered; pin it with `git persona use`.
+- **Commit signing** is not managed. A global `user.signingkey` signs in every profile, linking the identities this tool separates — see [docs/configuration.md](docs/configuration.md) for the per-profile pattern.
+- **Symlinked folders** are covered on both the link and the real route automatically, but unusual symlink chains inside an already-covered tree can still surprise — `check` tells you what git actually resolves.
+- **Generated keys have no passphrase by default** so scripts and agents work unattended. `create --ssh-passphrase` lets ssh-keygen prompt for one instead, and `ssh-keygen -p` adds one later.
+
+## Troubleshooting
+
+| Symptom | First move |
+|---|---|
+| Repo commits as the wrong identity | `git persona current` — it names both sides and the source file |
+| Setup feels off after manual `git config` edits | `git persona check`, then `git persona check --fix` |
+| Push asks for a password or is refused | Wrong or missing key: `ssh -T git@<host>` tests the key itself |
+| `current` says no profile applies | The repo is outside every ruled folder — `use-folder` or `use` |
+| A pinned repo still shows old values after `edit` | Pins are copies: rerun `git persona use <id>` inside the repo |
+
+## Update and uninstall
+
+One-liner installs: re-run the same install command — it fetches the current release over the old binary. Source installs: `git pull && make update`.
 
 ```bash
-make test
+git persona uninstall        # removes rules, seeds and profiles — keys are kept
+rm ~/.local/bin/git-persona  # then remove the binary itself
 ```
 
-Or directly:
+## Requirements and compatibility
 
-```bash
-bash tests/test_basic.sh
-```
+- Bash 3.2+ (including the macOS default), Git 2.13+, OpenSSH
+- **Tested in CI**: Ubuntu, macOS, Alpine — 260+ assertions on every push
+- Expected to work anywhere bash and git run, including WSL and Git Bash; those two are not in CI, so please report what you find
+- `#!/bin/bash` is required in the shebang sense: systems without that path (NixOS being the known one) need the script invoked as `bash git-persona` or the binary patched
 
-The test suite runs in an isolated temp directory and won't touch your real profiles or SSH keys.
+## Contributing, security, license
 
-## Changelog
-
-See [CHANGELOG.md](CHANGELOG.md) for version history.
-
-## Contributing
-
-See [Contributing Guide](docs/contributing.md) for development setup, testing, and code style.
-
-Pull requests are welcome. Please ensure tests pass before submitting.
-
-## Documentation
-
-- [Usage Guide](docs/usage.md) — detailed command reference
-- [Configuration](docs/configuration.md) — file locations and internals
-- [Contributing](docs/contributing.md) — development setup and guidelines
-- [Changelog](CHANGELOG.md) — version history
-- [Code of Conduct](CODE_OF_CONDUCT.md) — community standards
-
-## License
-
-MIT — see [LICENSE](LICENSE)
-
-## Support
-
-If you find this tool useful, consider buying me a coffee:
-
-[![Buy Me A Coffee](https://img.shields.io/badge/☕-Buy%20Me%20A%20Coffee-yellow)](https://buymeacoffee.com/balaianu)
+Contributions welcome — see [docs/contributing.md](docs/contributing.md). Security issues: see [SECURITY.md](SECURITY.md). MIT licensed. If this saved you a force-push: [buy me a coffee](https://buymeacoffee.com/balaianu).

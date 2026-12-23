@@ -1,8 +1,10 @@
 #!/bin/bash
+# shellcheck disable=SC2088
+# (tilde strings are data here: the script parses and rewrites ~/ forms in
+# gitconfig values by design)
 
 # git-persona: manage multiple git identities with SSH keys and includeIf
 # Usage: git-persona <command> [args]
-# Version: 1.4.8
 # License: MIT
 # Dependencies: bash 3.2+, git 2.13+, openssh (ssh-keygen)
 
@@ -53,29 +55,41 @@ usage() {
 Usage: git-persona <command> [args]
 
 Commands:
-  create <id> <name> <email> [base_dir] [--no-ssh-key]
+  create <id> <name> <email> [base_dir] [--no-ssh-key] [--ssh-passphrase]
                                         Create a new profile (generates SSH key by default)
-  list                                  List all profiles
+  list                                  List all profiles and the folders they rule
+  edit <id> [--name=<name>] [--email=<email>]
+                                        Change name or email, keeping folders and key ownership
   delete <id> [--with-keys]             Delete a profile (keeps SSH key by default)
-  use <id>                              Apply profile to current repo
+  use <id>                              Pin a profile into the current repo
+  unuse                                 Remove a pinned identity from the current repo
   use-folder <id> <folder>              Apply profile to a folder via includeIf
+  unassign <id> <folder>                Remove one folder rule from a profile
   current                               Show the profile for the current directory
   check [--fix]                         Audit the setup for identity hazards; repair with --fix
+  uninstall [--yes]                     Remove all rules, seeds and profiles (keeps SSH keys)
   skill                                 Print the agent manual (for AI agents)
   version                               Show the version of git-persona
 
 Flags:
-  --no-ssh-key    (create)  Skip SSH key generation
-  --with-keys     (delete)  Also remove the SSH key pair
+  --no-ssh-key    (create)    Skip SSH key generation
+  --ssh-passphrase (create)   Let ssh-keygen prompt for a passphrase
+  --with-keys     (delete)    Also remove the SSH key pair
+  --yes           (uninstall) Do not ask for confirmation
+
+'git-persona <command> --help' prints the same usage line for one command.
 
 Examples:
   git persona create work "Work Name" work@example.com ~/work
   git persona create personal "Personal Name" personal@example.com ~/personal --no-ssh-key
+  git persona edit work --email=new@example.com
   git persona use work
   git persona use-folder work ~/work
+  git persona unassign work ~/old-folder
   git persona current
+  git persona check
   git persona delete work --with-keys
-  git persona version
+  git persona uninstall
 EOF
 }
 
@@ -460,6 +474,20 @@ DP_MEMO_K=()
 DP_MEMO_V=()
 DP_MEMO_N=0
 
+# Write the folder rules for one profile: the path as given and, when a
+# symlink sits anywhere along it, the real path too. Which form git presents
+# depends on how the repo is reached, so one form alone leaves a route with
+# no profile. The pair shares one profile file, so everything keyed on that
+# file — delete, reassignment, nesting, check — treats the two as one.
+add_include_rules() {
+    local dir="$1" profile_file="$2" phys_form
+    add_include_if "$dir" "$profile_file"
+    phys_form="$(dir_physical "$dir")"
+    if [ -n "$phys_form" ] && [ "$phys_form" != "$dir" ] && valid_gitdir "$phys_form" 2>/dev/null; then
+        add_include_if "$phys_form" "$profile_file"
+    fi
+}
+
 # Result in DP_RESULT, not stdout: in "$(...)" the memo writes die with the
 # subshell and the cache never hits, which is exactly where the time went.
 dir_physical_memo() {
@@ -690,6 +718,10 @@ match_includefile() {
         fi
 
         if [ "$in_block" = 1 ] && parse_path_line "$line"; then
+            # only our own rules count — a user includeIf for the same folder
+            # would otherwise hide the profile rule and a wrong identity
+            # would report as "no matching profile"
+            is_persona_path "$PATH_VALUE" || continue
             for cur in "$current_dir" "$physical_dir"; do
                 for blk in "$block_dir" "$block_phys"; do
                     [ -n "$blk" ] || continue
@@ -888,6 +920,106 @@ finish_block() {
 
 # Remove every [includeIf] block whose path points at profile_file. Everything
 # else in the file, including blank lines, is left untouched.
+# Targeted removal for unassign: drop only the blocks whose gitdir condition
+# targets dir AND whose path is profile_file. Blocks carrying the user's own
+# paths alongside keep those — only our line leaves. Returns nonzero when
+# nothing matched.
+remove_include_if_targeted() {
+    local dir="$1" profile_file="$2"
+    [ -f "$GITCONFIG" ] || return 1
+
+    acquire_gitconfig_lock
+    new_tmp_file
+    local in_block=0 hits_dir=0 saved_header="" block_buf=""
+    local line nl=$'
+' removed=0
+    local cr=$'
+'
+
+    _blanks=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ "$in_block" = 1 ]; then
+            if is_section_start "$line"; then
+                _finish_targeted "$dir" "$profile_file"
+                in_block=0
+            else
+                block_buf="${block_buf}${line}${nl}"
+                continue
+            fi
+        fi
+
+        if is_includeif_header "$line"; then
+            in_block=1
+            hits_dir=0
+            saved_header="$line"
+            block_buf=""
+            if includeif_condition "$line"; then
+                if parse_gitdir_condition "$INCLUDEIF_COND"; then
+                    case "${GD_DIR%/}" in
+                        "$dir") hits_dir=1 ;;
+                    esac
+                fi
+            fi
+            continue
+        fi
+
+        if [ -z "$line" ]; then
+            _blanks=$((_blanks + 1))
+            continue
+        fi
+
+        flush_blanks
+        printf '%s\n' "$line"
+    done < "$GITCONFIG" > "$TMP_FILE"
+
+    {
+        if [ "$in_block" = 1 ]; then
+            _finish_targeted "$dir" "$profile_file"
+        fi
+        flush_blanks
+    } >> "$TMP_FILE"
+
+    commit_gitconfig
+    release_gitconfig_lock
+    [ "$RT_REMOVED" = 1 ]
+}
+
+RT_REMOVED=0
+# Emit one collected includeIf block for the targeted removal: when it is the
+# dir+profile pair, our path lines leave; a block left with no path lines at
+# all is dropped whole.
+_finish_targeted() {
+    local dir="$1" profile_file="$2"
+    local line kept="" body any_path=0 stripped=0
+    local nl=$'
+'
+
+    body="${block_buf%"$nl"}"
+    while IFS= read -r line; do
+        if [ "$hits_dir" = 1 ] && parse_path_line "$line"; then
+            if [ "$PATH_VALUE" = "$profile_file" ]; then
+                stripped=1
+                RT_REMOVED=1
+                continue
+            fi
+        fi
+        kept="${kept}${line}${nl}"
+        if parse_path_line "$line"; then
+            any_path=1
+        fi
+    done <<< "$body"
+
+    if [ "$stripped" = 1 ] && [ "$any_path" = 0 ]; then
+        if [ "$_blanks" -gt 0 ]; then
+            _blanks=$((_blanks - 1))
+        fi
+        return
+    fi
+    flush_blanks
+    printf '%s\n' "$saved_header"
+    printf '%s' "$kept"
+}
+
 remove_include_if() {
     local profile_file="$1"
     [ -f "$GITCONFIG" ] || return 0
@@ -1015,7 +1147,7 @@ normalize_gitconfig() {
     new_tmp_file
     local nl=$'\n'
     local line header_name
-    local -a U_KIND=() U_TEXT=() U_DIR=() U_DEPTH=()
+    local -a U_KIND=() U_TEXT=() U_DEPTH=()
     local nunits=0
     local cur_kind="prelude" cur_text="" cur_dir=""
     local in_pif=0 pif_body="" pif_dir=""
@@ -1029,7 +1161,6 @@ normalize_gitconfig() {
         [ -z "$cur_text" ] && [ "$nunits" -gt 0 ] && return 0
         U_KIND[$nunits]="$cur_kind"
         U_TEXT[$nunits]="$cur_text"
-        U_DIR[$nunits]="$cur_dir"
         if [ "$cur_kind" = "pif" ]; then
             U_DEPTH[$nunits]="$(dir_depth "$(dir_physical "$cur_dir")")"
         else
@@ -1409,6 +1540,10 @@ rollback_create() {
     # the files leaves a dangling includeIf pointing at nothing
     if [ -n "$RB_PROFILE" ] && [ -f "$GITCONFIG" ]; then
         remove_include_if "$RB_PROFILE" 2>/dev/null || true
+        # a rolled-back first create leaves the seeds it wrote in a file that
+        # may have started empty — pristine seeds prune themselves when no
+        # rules remain, exactly as delete does
+        prune_pristine_seeds 2>/dev/null || true
     fi
     [ -z "$RB_PROFILE" ] || rm -f "$RB_PROFILE"
     [ -z "$RB_CONF" ] || rm -f "$RB_CONF"
@@ -1421,10 +1556,14 @@ cmd_create() {
     local positional=()
     local arg
 
+    local interactive_passphrase=false
     for arg in "$@"; do
         case "$arg" in
             --no-ssh-key)
                 generate_key=false
+                ;;
+            --ssh-passphrase)
+                interactive_passphrase=true
                 ;;
             --*)
                 die "Unknown option: $arg"
@@ -1436,7 +1575,7 @@ cmd_create() {
     done
 
     if [ "${#positional[@]}" -lt 3 ] || [ "${#positional[@]}" -gt 4 ]; then
-        die "Usage: git-persona create <id> <name> <email> [base_dir] [--no-ssh-key]"
+        die "Usage: git-persona create <id> <name> <email> [base_dir] [--no-ssh-key] [--ssh-passphrase]"
     fi
 
     local id="${positional[0]}"
@@ -1452,6 +1591,17 @@ cmd_create() {
     fi
     if ! valid_text "$email"; then
         die "Error: email is empty or contains control characters."
+    fi
+    # git strips angle brackets from names and emails when it builds an
+    # ident, so a profile carrying them could never match what git resolves
+    case "$name" in
+        *"<"*|*">"*) die "Error: name must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
+    esac
+    case "$email" in
+        *"<"*|*">"*) die "Error: email must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
+    esac
+    if ! printf '%s' "$email" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'; then
+        err "Warning: '$email' does not look like an email address."
     fi
 
     if [ "${#positional[@]}" -ge 4 ]; then
@@ -1532,17 +1682,36 @@ cmd_create() {
 
     if [ -n "$key_file" ]; then
         if [ "$key_owned" = 1 ]; then
+            if ! command -v ssh-keygen >/dev/null 2>&1; then
+                rm -f "$RB_PROFILE" "$RB_CONF" 2>/dev/null
+                die "Error: ssh-keygen not found — install openssh, or create the profile without a key using --no-ssh-key."
+            fi
             if [ ! -d "$SSH_DIR" ]; then
                 mkdir -p "$SSH_DIR"
                 chmod 700 "$SSH_DIR"
             fi
-            ssh-keygen -t ed25519 -C "$email" -f "$key_file" -N ""
+            if [ "$interactive_passphrase" = true ]; then
+                echo "ssh-keygen will now ask for the passphrase — it is not stored anywhere."
+                ssh-keygen -t ed25519 -C "$email" -f "$key_file"
+            else
+                ssh-keygen -t ed25519 -C "$email" -f "$key_file" -N ""
+                err "Note: the key has no passphrase (the default, so scripts and agents work unattended). Use --ssh-passphrase at creation time for a prompted one, or ssh-keygen -p -f $key_file any time."
+            fi
         else
             echo "SSH key already exists at $key_file"
         fi
+        # asymmetric leftovers: a .pub without its private key is not ours to
+        # overwrite, and a missing .pub must not be advertised as existing
+        if [ -e "${key_file}.pub" ] && [ ! -e "$key_file" ]; then
+            rm -f "$RB_PROFILE" "$RB_CONF" 2>/dev/null
+            die "Error: ${key_file}.pub exists but the private key does not — refusing to overwrite what may be yours. Move it aside or use --no-ssh-key."
+        fi
+        if [ -e "$key_file" ] && [ ! -e "${key_file}.pub" ]; then
+            err "Warning: ${key_file}.pub is missing — regenerate it with: ssh-keygen -y -f $key_file > ${key_file}.pub"
+        fi
     fi
 
-    add_include_if "$base_dir" "$profile_file"
+    add_include_rules "$base_dir" "$profile_file"
     normalize_gitconfig
     sync_all_keyless
     if ordering_violation_exists; then
@@ -1589,6 +1758,23 @@ cmd_list() {
         echo "    email:    ${P_email}"
         echo "    base_dir: ${P_base_dir}"
         echo "    key:      ${P_key_file:-(none)}"
+        # the real coverage is the rules, not the conf: use-folder adds more,
+        # and the base_dir line alone never told that story
+        local ruled ruled_any=0
+        persona_dirs_for "${PROFILES_DIR}/${P_id}.gitconfig"
+        while IFS= read -r ruled; do
+            [ -n "$ruled" ] || continue
+            if [ "$ruled" != "$P_base_dir" ]; then
+                if [ "$ruled_any" = 0 ]; then
+                    echo "    folders:  ${ruled}"
+                    ruled_any=1
+                else
+                    echo "              ${ruled}"
+                fi
+            fi
+        done <<LIST_EOF
+$PDF_OUT
+LIST_EOF
         count=$((count + 1))
     done
 
@@ -1670,6 +1856,7 @@ cmd_delete() {
     fi
 
     echo "Profile '$id' deleted."
+    err "Note: repos pinned with 'use $id' keep their stale identity and key reference — git-persona cannot know which they are. Inside each, run 'git persona unuse' or pin a different profile."
     if [ -n "$base_dir" ]; then
         echo "Note: base directory $base_dir was not removed."
     fi
@@ -1705,8 +1892,12 @@ cmd_use() {
         if [ -n "$P_key_file" ]; then
             err "Warning: SSH key $P_key_file not found; core.sshCommand was not set."
         fi
-        # Clear any previous sshCommand so we don't push with a stale key
-        git config --unset core.sshCommand 2>/dev/null || true
+        # Clear any previous sshCommand so we don't push with a stale key —
+        # and say so: it may have been the user's own, not ours
+        if git config --get core.sshCommand >/dev/null 2>&1; then
+            git config --unset core.sshCommand 2>/dev/null || true
+            echo "Note: the repo's previous core.sshCommand was cleared — profile '$id' has no key. Set it again by hand if it was your own."
+        fi
     fi
 
     echo "Profile '$id' applied to current repo."
@@ -1741,7 +1932,7 @@ cmd_use_folder() {
     load_profile "$id" || die "Error: profile '$id' could not be read."
     require_complete_profile "$id"
 
-    add_include_if "$folder" "$P_profile_file"
+    add_include_rules "$folder" "$P_profile_file"
     normalize_gitconfig
     sync_all_keyless
     if ordering_violation_exists; then
@@ -1865,7 +2056,7 @@ probe_resolve_include() {
 # recursively mirrored copies.
 probe_mirror_file() {
     local srcfile="$1" outfile="$2" depth="$3"
-    local line sourcedir in_incsec=0 cond keyrest
+    local line sourcedir in_incsec=0 keyrest
     sourcedir="$(dirname "$srcfile")"
     PROBE_INCN=$((PROBE_INCN + 1))
     while IFS= read -r line || [ -n "$line" ]; do
@@ -2197,6 +2388,9 @@ check_emit_findings() {
             [ "$a" = "$b" ] && continue
             pos2="${SC_PIF_POS[$b]}"
             dir2="${SC_PIF_DIR[$b]}"
+            if [ "${SC_PIF_PHYS[$a]}" = "${SC_PIF_PHYS[$b]}" ]; then
+                continue
+            fi
             if [ "$pos1" -gt "$pos2" ] && [ "$dir1" != "$dir2" ] && dir_within "${SC_PIF_PHYS[$b]}" "${SC_PIF_PHYS[$a]}"; then
                 local uip blocked=0
                 for uip in $SC_UIF_POS; do
@@ -2326,6 +2520,173 @@ run_audit() {
     if [ "$SC_UIF" = 1 ]; then
         echo "note: your own include/includeIf sections are present — git-persona reorders only where no rule of yours lies between."
     fi
+}
+
+cmd_edit() {
+    local id="" new_name="" new_email="" arg
+    local positional=()
+    for arg in "$@"; do
+        case "$arg" in
+            --name=*)  new_name="${arg#--name=}" ;;
+            --email=*) new_email="${arg#--email=}" ;;
+            --*)       die "Unknown option: $arg" ;;
+            *)         positional+=("$arg") ;;
+        esac
+    done
+    if [ "${#positional[@]}" -ne 1 ]; then
+        die "Usage: git-persona edit <id> [--name=<name>] [--email=<email>]"
+    fi
+    id="${positional[0]}"
+    if ! profile_exists "$id"; then
+        die "Profile '$id' not found."
+    fi
+    if [ -z "$new_name" ] && [ -z "$new_email" ]; then
+        die "Nothing to edit: pass --name=<name> and/or --email=<email>."
+    fi
+
+    load_profile "$id" || die "Error: profile '$id' could not be read."
+    local conf_file="${PROFILES_DIR}/${id}.conf"
+    local profile_file="${PROFILES_DIR}/${id}.gitconfig"
+    [ -n "$new_name" ] && P_name="$new_name"
+    [ -n "$new_email" ] && P_email="$new_email"
+    case "$P_name" in
+        *"<"*|*">"*) die "Error: name must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
+    esac
+    case "$P_email" in
+        *"<"*|*">"*) die "Error: email must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
+    esac
+
+    # rewrite both files in place: folders live in ~/.gitconfig rules that
+    # point at the profile file, so they survive untouched, and key_owned is
+    # carried over verbatim — the whole point of the command
+    write_profile_gitconfig "$profile_file" "$P_name" "$P_email" "$P_key_file"
+    printf '%s\n' \
+        "id=\"${id}\"" \
+        "name=\"$(shell_escape "$P_name")\"" \
+        "email=\"$(shell_escape "$P_email")\"" \
+        "base_dir=\"$(shell_escape "$P_base_dir")\"" \
+        "key_file=\"$(shell_escape "$P_key_file")\"" \
+        "profile_file=\"$(shell_escape "$P_profile_file")\"" \
+        "key_owned=\"${P_key_owned}\"" > "$conf_file"
+    conf_cache_invalidate
+
+    echo "Profile '$id' updated: ${P_name} <${P_email}>"
+    echo "Note: repos already pinned with 'use' keep their old values — rerun 'git persona use $id' inside them to refresh."
+}
+
+cmd_unassign() {
+    if [ $# -ne 2 ]; then
+        die "Usage: git-persona unassign <id> <folder>"
+    fi
+    local id="$1" folder="$2"
+    if ! profile_exists "$id"; then
+        die "Profile '$id' not found."
+    fi
+    load_profile "$id" || die "Error: profile '$id' could not be read."
+    case "$folder" in
+        "~/"*) folder="${HOME}/${folder#~/}" ;;
+    esac
+    while [ "${folder%/}" != "$folder" ]; do folder="${folder%/}"; done
+
+    # remove exactly the blocks that pair this folder with this profile —
+    # both symlink forms, if the pair exists
+    local profile_file="${PROFILES_DIR}/${id}.gitconfig"
+    local removed=0 form phys_form
+    phys_form="$(dir_physical "$folder")"
+    for form in "$folder" "$phys_form"; do
+        [ -n "$form" ] || continue
+        if remove_include_if_targeted "$form" "$profile_file"; then
+            removed=1
+        fi
+    done
+    if [ "$removed" = 1 ]; then
+        normalize_gitconfig
+        echo "Folder '$folder' unassigned from profile '$id'."
+        if [ "$folder" = "$P_base_dir" ] || [ "$phys_form" = "$(dir_physical "$P_base_dir")" ]; then
+            err "Warning: that was the profile's own base directory — it now applies nowhere until you 'use-folder' again."
+        fi
+    else
+        echo "No rule for '$folder' points at profile '$id' — nothing to remove."
+    fi
+}
+
+cmd_unuse() {
+    if ! git rev-parse --git-dir >/dev/null 2>&1; then
+        die "Not a git repository. Run this from inside a repo."
+    fi
+    local had=0 k
+    for k in user.name user.email core.sshCommand; do
+        if git config --local --get "$k" >/dev/null 2>&1; then
+            had=1
+        fi
+    done
+    if [ "$had" = 0 ]; then
+        echo "This repo carries no pinned identity — nothing to undo."
+        return 0
+    fi
+    git config --local --unset user.name 2>/dev/null || true
+    git config --local --unset user.email 2>/dev/null || true
+    git config --local --unset core.sshCommand 2>/dev/null || true
+    echo "Repo-local identity cleared. Folder rules apply again where they cover this repo."
+    err "Note: values that predated the pin cannot be restored — git-persona does not record what 'use' overwrote."
+}
+
+cmd_uninstall() {
+    local assume_yes=0 arg
+    for arg in "$@"; do
+        case "$arg" in
+            --yes) assume_yes=1 ;;
+            --*)   die "Unknown option: $arg" ;;
+            *)     die "Usage: git-persona uninstall [--yes]" ;;
+        esac
+    done
+
+    init
+
+    # inventory first: rules, profiles, seeds, keys — the user sees exactly
+    # what leaves and what stays before anything moves
+    local conf nrules=0 nprofiles=0 pf
+    for conf in "${PROFILES_DIR}"/*.conf; do
+        [ -f "$conf" ] || continue
+        nprofiles=$((nprofiles + 1))
+    done
+    if [ -f "$GITCONFIG" ]; then
+        nrules=$(grep -c '\.config/git-persona/profiles/' "$GITCONFIG" 2>/dev/null || echo 0)
+    fi
+
+    echo "git-persona uninstall will:"
+    echo "  remove $nrules folder rule(s) from $GITCONFIG"
+    echo "  remove the seeded [user]/[core] sections if they are still pristine"
+    echo "  remove $nprofiles profile(s) in ${PROFILES_DIR}"
+    echo "  KEEP every SSH key in ${SSH_DIR} — removing them is your call, deliberately:"
+    echo "    ls ${SSH_DIR}/id_ed25519_git_*"
+    echo "It does not remove the git-persona script itself — delete the binary afterwards."
+    echo
+
+    if [ "$assume_yes" = 0 ]; then
+        printf 'Proceed? [y/N] '
+        local answer
+        read -r answer
+        case "$answer" in
+            y|Y|yes) ;;
+            *) echo "Aborted — nothing was touched."; return 1 ;;
+        esac
+    fi
+
+    # rules out first — a failure here leaves the profiles intact rather than
+    # dangling, same ordering delete uses
+    for conf in "${PROFILES_DIR}"/*.conf; do
+        [ -f "$conf" ] || continue
+        load_conf_valid "$conf" || continue
+        pf="${PROFILES_DIR}/${P_id}.gitconfig"
+        remove_include_if "$pf"
+    done
+    prune_pristine_seeds
+
+    rm -rf "${PROFILES_DIR}"
+    conf_cache_invalidate
+    echo "Uninstalled: rules, seeds and profiles removed; SSH keys kept."
+    echo "To finish: remove the git-persona script itself, and any keys you no longer want."
 }
 
 cmd_check() {
@@ -2474,17 +2835,45 @@ cmd_current() {
     current_dir="$(pwd)"
     physical_dir="$(pwd -P)"
 
-    local in_repo=0
+    local in_repo=0 gitdir_phys="" gitdir_logical=""
     if git rev-parse --git-dir >/dev/null 2>&1; then
         in_repo=1
     fi
 
-    # which profile the folder rules select here — deepest match, physical
-    # and logical both, exactly what git resolves
-    local matched_file conf conf_id
-    matched_file="$(match_includefile "$current_dir" "$physical_dir")"
+    # git matches includeIf conditions against the location of the repository,
+    # not the working tree — in a linked worktree or submodule the two differ,
+    # and matching cwd would lie. Match what git matches.
+    local match_dir="$current_dir" match_phys="$physical_dir" worktree_note=""
+    if [ "$in_repo" = 1 ]; then
+        local gd
+        gd="$(git rev-parse --git-dir 2>/dev/null)"
+        case "$gd" in
+            /*) ;;
+            *) gd="${current_dir}/${gd}" ;;
+        esac
+        gitdir_logical="${gd%/.git}"
+        gitdir_logical="${gitdir_logical%/}"
+        if [ -d "$gd" ]; then
+            gitdir_phys="$(cd "$gd" && pwd -P)"
+        fi
+        local gd_parent="$gitdir_phys"
+        while [ "${gd_parent%/}" != "$gd_parent" ]; do gd_parent="${gd_parent%/}"; done
+        match_dir="$gitdir_logical"
+        match_phys="$gd_parent"
+    fi
 
-    local have_rule=0
+    local matched_file conf conf_id
+    matched_file="$(match_includefile "$match_dir" "$match_phys")"
+    # the cwd answer, for the explanation when it differs from the repo answer
+    local cwd_file=""
+    if [ "$match_phys" != "$physical_dir" ]; then
+        cwd_file="$(match_includefile "$current_dir" "$physical_dir")"
+        if [ "$cwd_file" != "$matched_file" ]; then
+            worktree_note="note: this is a linked worktree or submodule — git applies folder rules by the repository's location, not the working tree's."
+        fi
+    fi
+
+    local have_rule=0 rule_id=""
     if [ -n "$matched_file" ]; then
         for conf in "${PROFILES_DIR}"/*.conf; do
             [ -f "$conf" ] || continue
@@ -2492,6 +2881,7 @@ cmd_current() {
             conf_id="${conf##*/}"
             if [ "${PROFILES_DIR}/${conf_id%.conf}.gitconfig" = "$matched_file" ]; then
                 have_rule=1
+                rule_id="${conf_id%.conf}"
                 break
             fi
         done
@@ -2509,16 +2899,64 @@ cmd_current() {
 
     # in a repo the truth needs no probe: git var resolves this very repo,
     # environment variables, repo config and every include by itself
-    local a_ident c_ident a_name a_email c_name c_email eff_ssh
+    local a_ident c_ident a_name a_email c_name c_email eff_ssh ssh_from_env=0
     a_ident="$(git var GIT_AUTHOR_IDENT 2>/dev/null || true)"
     c_ident="$(git var GIT_COMMITTER_IDENT 2>/dev/null || true)"
     current_parse_ident "$a_ident"; a_name="$CI_NAME"; a_email="$CI_EMAIL"
     current_parse_ident "$c_ident"; c_name="$CI_NAME"; c_email="$CI_EMAIL"
-    eff_ssh="$(git config core.sshCommand 2>/dev/null || true)"
+    if [ -n "${GIT_SSH_COMMAND:-}" ]; then
+        eff_ssh="$GIT_SSH_COMMAND"
+        ssh_from_env=1
+    else
+        eff_ssh="$(git config core.sshCommand 2>/dev/null || true)"
+    fi
 
-    if [ "$have_rule" = 1 ]; then
-        local exp_id="$P_id" exp_name="$P_name" exp_email="$P_email" exp_key="$P_key_file"
-        local pf="${PROFILES_DIR}/${exp_id}.gitconfig" exp_ssh=""
+    # a deliberate pin: the repo's own config carries one full profile
+    # identity. The pin is the expected identity then — 'use' is documented
+    # exactly for overriding the folder rule in one repo.
+    local pin_id="" pin_name="" pin_email="" local_n local_e
+    local_n="$(git config --local --get user.name 2>/dev/null || true)"
+    local_e="$(git config --local --get user.email 2>/dev/null || true)"
+    if [ -n "$local_n" ] && [ -n "$local_e" ]; then
+        local local_ssh
+        local_ssh="$(git config --local --get core.sshCommand 2>/dev/null || true)"
+        for conf in "${PROFILES_DIR}"/*.conf; do
+            [ -f "$conf" ] || continue
+            load_conf_valid "$conf" || continue
+            if [ "$P_name" = "$local_n" ] && [ "$P_email" = "$local_e" ]; then
+                # twins share name+email — the pinned ssh command disambiguates
+                if [ -n "$local_ssh" ] && [ -n "$P_key_file" ]; then
+                    ssh_command_matches "$local_ssh" "$P_key_file" || continue
+                fi
+                pin_id="$P_id"
+                pin_name="$P_name"
+                pin_email="$P_email"
+                break
+            fi
+        done
+    fi
+
+    # choose the expectation: the pin when present, else the folder rule
+    local exp_id="" exp_name="" exp_email="" exp_ssh="" pinned=0
+    if [ -n "$pin_id" ]; then
+        pinned=1
+        exp_id="$pin_id"; exp_name="$pin_name"; exp_email="$pin_email"
+    elif [ "$have_rule" = 1 ]; then
+        exp_id="$rule_id"
+        # reload the rule profile's values (the scan above leaves the last)
+        for conf in "${PROFILES_DIR}"/*.conf; do
+            [ -f "$conf" ] || continue
+            load_conf_valid "$conf" || continue
+            conf_id="${conf##*/}"
+            if [ "${conf_id%.conf}" = "$rule_id" ]; then
+                exp_name="$P_name"; exp_email="$P_email"
+                break
+            fi
+        done
+    fi
+
+    if [ -n "$exp_id" ]; then
+        local pf="${PROFILES_DIR}/${exp_id}.gitconfig"
         if [ -f "$pf" ]; then
             exp_ssh="$(git config --file "$pf" core.sshCommand 2>/dev/null || true)"
         fi
@@ -2533,38 +2971,91 @@ cmd_current() {
 
         if [ "$mismatch" = 0 ]; then
             print_current "Current profile"
+            if [ "$pinned" = 1 ]; then
+                if [ "$have_rule" = 1 ] && [ "$rule_id" != "$exp_id" ]; then
+                    echo "  (pinned in this repo's own config; overrides the folder rule for '${rule_id}')"
+                else
+                    echo "  (pinned in this repo's own config)"
+                fi
+            elif [ "$have_rule" = 0 ]; then
+                echo "  (pinned in this repo's own config; no folder rule covers this path)"
+            fi
             return 0
         fi
 
-        echo "Profile '${exp_id}' applies here by folder rule, but git resolves differently:"
-        if [ "$a_name" != "$exp_name" ] || [ "$a_email" != "$exp_email" ]; then
-            echo "  author:    ${a_name:-?} <${a_email:-?}>  — profile expects ${exp_name} <${exp_email}>"
+        if [ "$pinned" = 1 ]; then
+            echo "Profile '${exp_id}' is pinned in this repo, but git resolves differently:"
+        elif [ "$have_rule" = 1 ]; then
+            echo "Profile '${exp_id}' applies here by folder rule, but git resolves differently:"
+        fi
+        # per-key source naming: the value that actually differs is the one
+        # whose origin matters
+        if [ "$a_name" != "$exp_name" ]; then
+            echo "  author name:  ${a_name:-?}  — profile expects ${exp_name}"
+            hint="$(current_source_hint author.name)"
+            [ -n "$hint" ] || hint="$(current_source_hint user.name)"
+            [ -n "$hint" ] && echo "             (from: $hint)"
+        fi
+        if [ "$a_email" != "$exp_email" ]; then
+            echo "  author email: ${a_email:-?}  — profile expects ${exp_email}"
             hint="$(current_source_hint author.email)"
             [ -n "$hint" ] || hint="$(current_source_hint user.email)"
-            [ -n "$hint" ] && echo "             (user.email/author.email from: $hint)"
+            [ -n "$hint" ] && echo "             (from: $hint)"
         fi
         if [ "$c_name" != "$exp_name" ] || [ "$c_email" != "$exp_email" ]; then
-            echo "  committer: ${c_name:-?} <${c_email:-?}>  — profile expects ${exp_name} <${exp_email}>"
+            echo "  committer:    ${c_name:-?} <${c_email:-?}>  — profile expects ${exp_name} <${exp_email}>"
+            hint="$(current_source_hint committer.email)"
+            [ -n "$hint" ] && echo "             (from: $hint)"
         fi
         if [ -n "$exp_ssh" ] && [ "$eff_ssh" != "$exp_ssh" ]; then
-            echo "  ssh:       ${eff_ssh:-(none)}  — profile expects ${exp_ssh:-(none)}"
+            echo "  ssh:          ${eff_ssh:-(none)}  — profile expects ${exp_ssh:-(none)}"
+            if [ "$ssh_from_env" = 1 ]; then
+                echo "             (from: GIT_SSH_COMMAND environment variable)"
+            else
+                hint="$(current_source_hint core.sshcommand)"
+                [ -n "$hint" ] && echo "             (from: $hint)"
+            fi
         fi
+        [ -n "$worktree_note" ] && echo "$worktree_note"
         echo "Run 'git persona check' for a full audit."
         return 1
     fi
 
-    # no folder rule — a use-pinned repo still counts when the whole resolved
-    # identity is exactly one profile's. Two passes, strongest signal first:
-    # the exact SSH command distinguishes twins that share name and email,
-    # and exact comparison keeps a key path from matching one it prefixes.
-    if [ -n "$eff_ssh" ]; then
+    # no pin and no rule by the repository's location — but the working tree
+    # itself may sit inside a ruled folder, which is the worktree trap: the
+    # user reasonably expects that profile and git will not apply it. When the
+    # resolved identity is not that profile's, the folder expectation is
+    # being violated, so it is a divergence, not an absence.
+    if [ -z "$exp_id" ] && [ -n "$cwd_file" ] && [ "$cwd_file" != "$matched_file" ]; then
+        for conf in "${PROFILES_DIR}"/*.conf; do
+            [ -f "$conf" ] || continue
+            load_conf_valid "$conf" || continue
+            conf_id="${conf##*/}"
+            if [ "${PROFILES_DIR}/${conf_id%.conf}.gitconfig" = "$cwd_file" ]; then
+                if [ "$a_name" != "$P_name" ] || [ "$a_email" != "$P_email" ] || [ "$c_name" != "$P_name" ] || [ "$c_email" != "$P_email" ]; then
+                    echo "This working tree sits inside the folder ruled for '${conf_id%.conf}', but git resolves:"
+                    echo "  author:    ${a_name:-?} <${a_email:-?}>  — not ${P_name} <${P_email}>"
+                    echo "$worktree_note"
+                    echo "The rule cannot cover this repo from here; use 'git persona use ${conf_id%.conf}' inside it to pin the identity directly."
+                    return 1
+                fi
+                break
+            fi
+        done
+    fi
+
+    # no pin, no folder rule — a profile may still be in effect through the
+    # global identity or an inherited config. SSH first for twins, then bare
+    # identity — and no pin claim: the repo's own config carries no identity
+    # here, so whatever matches came from somewhere else.
+    if [ -n "$eff_ssh" ] && [ "$ssh_from_env" = 0 ]; then
         for conf in "${PROFILES_DIR}"/*.conf; do
             [ -f "$conf" ] || continue
             load_conf_valid "$conf" || continue
             if [ -n "$P_key_file" ] && ssh_command_matches "$eff_ssh" "$P_key_file"; then
                 if [ "$a_name" = "$P_name" ] && [ "$a_email" = "$P_email" ] && [ "$c_name" = "$P_name" ] && [ "$c_email" = "$P_email" ]; then
                     print_current "Current profile"
-                    echo "  (pinned in this repo's own config; no folder rule covers this path)"
+                    echo "  (no folder rule covers this path)"
                     return 0
                 fi
             fi
@@ -2575,7 +3066,7 @@ cmd_current() {
         load_conf_valid "$conf" || continue
         if [ "$a_name" = "$P_name" ] && [ "$a_email" = "$P_email" ] && [ "$c_name" = "$P_name" ] && [ "$c_email" = "$P_email" ]; then
             print_current "Current profile"
-            echo "  (pinned in this repo's own config; no folder rule covers this path)"
+            echo "  (no folder rule covers this path)"
             return 0
         fi
     done
@@ -2584,6 +3075,7 @@ cmd_current() {
     if [ -n "$a_name" ] || [ -n "$a_email" ]; then
         echo "  git would commit as: ${a_name:-?} <${a_email:-?}>"
     fi
+    [ -n "$worktree_note" ] && echo "$worktree_note"
     return 2
 }
 
@@ -2611,9 +3103,13 @@ means rewriting it.
    create exactly the misattribution this tool exists to prevent.
 
 2. Before committing in an unfamiliar repository, verify:
-     git persona current        — which profile applies here, with details
+     git persona current        — what git will really commit as here
      git var GIT_AUTHOR_IDENT   — the identity a commit would actually carry
-   In a healthy setup they agree.
+   In a healthy setup they agree. `current` exits 0 when the right identity
+   is in effect, 1 when a profile applies but something diverges, 2 when no
+   profile applies — it is safe to gate commits on in a hook or script.
+   `git persona check` audits the whole setup the same way: exit 0 clean,
+   1 findings, 2 the audit itself could not run.
 
 3. A missing or wrong resolved identity is a symptom, not something to
    patch. It means the repository is outside every profile's base
@@ -2639,22 +3135,32 @@ means rewriting it.
 git-persona installs as a git subcommand: `git persona <verb>` and
 `git-persona <verb>` are identical.
 
-  list                                all profiles: name, email, base dir, key
-  current                             profile applying to the current directory
+  list                                all profiles with every folder they rule
+  current                             what git really commits as here (exit 0/1/2)
+  check [--fix]                       audit the whole setup; repair the
+                                      mechanical cases with --fix
   use <id>                            pin the current repository to a profile
                                       (writes repo-local config; outranks
                                       folder wiring)
+  unuse                               remove a pin from the current repository
   use-folder <id> <dir>               cover an additional folder with a profile
-  create <id> <name> <email> [base_dir] [--no-ssh-key]
+  unassign <id> <dir>                 remove one folder rule from a profile
+  create <id> <name> <email> [base_dir] [--no-ssh-key] [--ssh-passphrase]
                                       new profile: SSH key, config, includeIf
                                       wiring; prints the public key to register
+  edit <id> [--name=] [--email=]      change identity, keeping folders and
+                                      key ownership
   delete <id> [--with-keys]           remove a profile; keys are kept unless
                                       --with-keys
+  uninstall [--yes]                   remove all rules, seeds and profiles;
+                                      keys are kept
   version                             version
   help                                usage summary
 
-`create`, `delete`, `use` and `use-folder` mutate the user's identity
-infrastructure. Never run them unless the user explicitly asked.
+`create`, `delete`, `edit`, `use`, `unuse`, `use-folder`, `unassign` and
+`uninstall` mutate the user's identity infrastructure. Never run them unless
+the user explicitly asked. `check` is always safe to run; `check --fix`
+mutates and needs the same consent.
 
 ## How resolution works
 
@@ -2679,7 +3185,64 @@ infrastructure. Never run them unless the user explicitly asked.
 SKILL_EOF
 }
 
+# Extract one command's usage line(s) for per-command --help.
+command_usage() {
+    sed -n "/^  $1 /p;/^  $1\t/p" <<'USAGE_EOF'
+  create <id> <name> <email> [base_dir] [--no-ssh-key] [--ssh-passphrase]
+                                        Create a new profile (generates SSH key by default)
+  list                                  List all profiles and the folders they rule
+  edit <id> [--name=<name>] [--email=<email>]
+                                        Change name or email, keeping folders and key ownership
+  delete <id> [--with-keys]             Delete a profile (keeps SSH key by default)
+  use <id>                              Pin a profile into the current repo
+  unuse                                 Remove a pinned identity from the current repo
+  use-folder <id> <folder>              Apply profile to a folder via includeIf
+  unassign <id> <folder>                Remove one folder rule from a profile
+  current                               Show the profile for the current directory
+  check [--fix]                         Audit the setup for identity hazards; repair with --fix
+  uninstall [--yes]                     Remove all rules, seeds and profiles (keeps SSH keys)
+  skill                                 Print the agent manual (for AI agents)
+  version                               Show the version of git-persona
+USAGE_EOF
+}
+
+# git 2.13 is the floor: includeIf arrived there. Check once per invocation,
+# quietly skipping the ancient-version corner cases of git --version parsing
+# by comparing with sort -V, which every platform with git also has.
+git_version_ok() {
+    command -v git >/dev/null 2>&1 || return 1
+    local v
+    v="$(git --version 2>/dev/null | sed 's/[^0-9.]*//;s/[^0-9.]*$//')"
+    [ -n "$v" ] || return 1
+    [ "$(printf '2.13\n%s\n' "$v" | sort -V | head -1)" = "2.13" ]
+}
+
 main() {
+    if ! git_version_ok; then
+        case "${1:-}" in
+            version|--version|-v|help|--help|-h|"") ;;
+            *) die "Error: git 2.13 or newer is required (includeIf support)." ;;
+        esac
+    fi
+    # per-command --help, and argument strictness for the no-argument commands
+    case "${2:-}" in
+        --help|-h)
+            case "$1" in
+                create|list|edit|delete|use|unuse|use-folder|unassign|current|check|uninstall|skill|version)
+                    command_usage "$1"
+                    exit 0
+                    ;;
+            esac
+            ;;
+    esac
+    case "$1" in
+        list|current|skill)
+            if [ $# -gt 1 ]; then
+                die "Error: '$1' takes no arguments."
+            fi
+            ;;
+    esac
+
     case "${1:-}" in
         create)
             shift
@@ -2699,6 +3262,22 @@ main() {
         use-folder)
             shift
             cmd_use_folder "$@"
+            ;;
+        uninstall)
+            shift
+            cmd_uninstall "$@"
+            ;;
+        edit)
+            shift
+            cmd_edit "$@"
+            ;;
+        unassign)
+            shift
+            cmd_unassign "$@"
+            ;;
+        unuse)
+            shift
+            cmd_unuse "$@"
             ;;
         check)
             shift

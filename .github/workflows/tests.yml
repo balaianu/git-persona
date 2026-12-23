@@ -25,6 +25,18 @@ jobs:
       - name: Verify syntax
         run: bash -n src/git-persona && bash -n install.sh
 
+
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Lint with shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning src/git-persona install.sh
+
   # Runs in docker from the Ubuntu runner instead of using a job container,
   # so JavaScript actions like checkout never need to run on musl.
   alpine:
