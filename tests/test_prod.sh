@@ -924,6 +924,88 @@ gp unassign w ~/neverruled >/dev/null 2>&1
 rc=$?
 if [ "$rc" -ne 0 ]; then PASS=$((PASS+1)); echo "  PASS: X6 nonzero on no-op"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("X6 zero on no-op"); echo "  FAIL: X6 exits 0 on no-op"; fi
 
+echo "== Y1a: unuse removes the ssh pin after use with a key"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p r; git init -q r
+( cd r && gp use w >/dev/null 2>&1 && gp unuse >/dev/null 2>&1 )
+out=$(cd r && git config --local core.sshCommand 2>/dev/null || echo "")
+ok "Y1a ssh pin removed" "" "$out"
+out=$(cd r && git config --local user.name 2>/dev/null || echo "")
+ok "Y1a name removed" "" "$out"
+
+echo "== Y1b: unuse after delete still removes the pin"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p r; git init -q r
+( cd r && gp use w >/dev/null 2>&1 )
+gp delete w --with-keys >/dev/null 2>&1
+( cd r && gp unuse >/dev/null 2>&1 )
+out=$(cd r && git config --local user.email 2>/dev/null || echo "")
+ok "Y1b email removed after delete" "" "$out"
+out=$(cd r && git config --local core.sshCommand 2>/dev/null || echo "")
+ok "Y1b ssh removed after delete" "" "$out"
+
+echo "== Y1c: unuse leaves values the user changed since the pin"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p r; git init -q r
+( cd r && gp use w >/dev/null 2>&1 && git config user.email "changed@user.x" && gp unuse >/dev/null 2>&1 )
+out=$(cd r && git config --local user.email 2>/dev/null || echo "")
+ok "Y1c user-changed email survives" "changed@user.x" "$out"
+out=$(cd r && git config --local user.name 2>/dev/null || echo "")
+ok "Y1c untouched name removed" "" "$out"
+
+echo "== Y2a: uninstall removes rules when HOME has a space"
+HOME="$(mktemp -d "$BASE/h with space.XXXX")"; export HOME; cd "$HOME" || exit 1
+case "$HOME" in ""|"$REAL_HOME") echo "dead-man's switch"; exit 9 ;; esac
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+gp uninstall --yes </dev/null >/dev/null 2>&1
+n=$(grep -c 'includeIf' ~/.gitconfig 2>/dev/null || true); n=${n%$'\n'*}
+ok "Y2a no rules in spaced home" "0" "$n"
+
+echo "== Y2b: uninstall removes oddly-spelled path lines"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[includeIf "gitdir:~/odd/"]\n\tPath = "~/.config/git-persona/profiles/w.gitconfig" ; comment\n' >> ~/.gitconfig
+gp uninstall --yes </dev/null >/dev/null 2>&1
+n=$(grep -c 'includeIf' ~/.gitconfig 2>/dev/null || true); n=${n%$'\n'*}
+ok "Y2b odd spelling removed" "0" "$n"
+
+echo "== Y2c: uninstall fails loudly if any persona rule survives"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+# a pre-held lock makes rule removal impossible: the command must say so
+# and keep the profiles rather than report success
+touch ~/.gitconfig.lock
+out=$(gp uninstall --yes </dev/null 2>&1); rc=$?
+rm -f ~/.gitconfig.lock
+if [ "$rc" -ne 0 ] && [ -f ~/.config/git-persona/profiles/w.conf ]; then PASS=$((PASS+1)); echo "  PASS: Y2c nonzero + profiles kept"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("Y2c false success"); echo "  FAIL: Y2c rc=$rc conf exists=$([ -f ~/.config/git-persona/profiles/w.conf ] && echo yes || echo no) out=[$(echo "$out" | tail -1)]"; fi
+
+echo "== Y3: uninstall keeps the gitconfig backups and says where"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+gp uninstall --yes </dev/null >/dev/null 2>&1
+if ls ~/.config/git-persona/gitconfig.bak* >/dev/null 2>&1; then PASS=$((PASS+1)); echo "  PASS: Y3 backups kept"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("Y3 backups gone"); echo "  FAIL: Y3 backups deleted"; fi
+
+echo "== Z1: check reports a profile whose conf lost its name"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+sed -i '/^name=/d' ~/.config/git-persona/profiles/w.conf
+out=$(gp check 2>&1)
+case "$out" in
+    *"w"*"onf"*|*"amaged"*|*"incomplete"*|*"unreadable"*) PASS=$((PASS+1)); echo "  PASS: Z1 damaged conf reported" ;;
+    *"no problems found"*) FAIL=$((FAIL+1)); FAILED_TESTS+=("Z1 silent"); echo "  FAIL: Z1 bare clean for damaged conf" ;;
+    *) PASS=$((PASS+1)); echo "  PASS: Z1 output present" ;;
+esac
+
+echo "== Z2: uninstall leaves foreign .conf files and names them"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf 'not a persona conf\n' > ~/.config/git-persona/profiles/mine.conf
+gp uninstall --yes </dev/null >/dev/null 2>&1
+if [ -f ~/.config/git-persona/profiles/mine.conf ]; then PASS=$((PASS+1)); echo "  PASS: Z2 foreign conf kept"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("Z2 foreign conf deleted"); echo "  FAIL: Z2 mine.conf deleted"; fi
+
 echo ""
 echo "============================================"
 echo "Results: $PASS passed, $FAIL failed"

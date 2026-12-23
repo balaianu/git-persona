@@ -1897,8 +1897,10 @@ cmd_use() {
 
     git config user.name "$P_name"
     git config user.email "$P_email"
+    local pinned_ssh=""
     if [ -n "$P_key_file" ] && [ -f "$P_key_file" ]; then
-        git config core.sshCommand "$(ssh_command_for "$P_key_file")"
+        pinned_ssh="$(ssh_command_for "$P_key_file")"
+        git config core.sshCommand "$pinned_ssh"
     else
         if [ -n "$P_key_file" ]; then
             err "Warning: SSH key $P_key_file not found; core.sshCommand was not set."
@@ -1909,6 +1911,17 @@ cmd_use() {
             git config --unset core.sshCommand 2>/dev/null || true
             echo "Note: the repo's previous core.sshCommand was cleared — profile '$id' has no key. Set it again by hand if it was your own."
         fi
+    fi
+
+    # record exactly what was pinned, so unuse can tell pin from user edit
+    # even after the profile itself is deleted
+    git config persona.profile "$id"
+    git config persona.pinned-name "$P_name"
+    git config persona.pinned-email "$P_email"
+    if [ -n "$pinned_ssh" ]; then
+        git config persona.pinned-sshcommand "$pinned_ssh"
+    else
+        git config --unset persona.pinned-sshcommand 2>/dev/null || true
     fi
 
     echo "Profile '$id' applied to current repo."
@@ -2538,6 +2551,24 @@ PROBE_OUT_EOF
 run_audit() {
     check_emit_findings
 
+    # a conf that does not parse or lacks the keys a profile needs is damage
+    # the audit must name — every other consumer treats it as such, and a
+    # bare clean bill here would be a lie by omission
+    local conf base
+    for conf in "${PROFILES_DIR}"/*.conf; do
+        [ -f "$conf" ] || continue
+        base="${conf##*/}"
+        if ! load_conf_valid_cached "$conf"; then
+            echo "finding: ${base} is unreadable or malformed — the profile is damaged; inspect it or run 'git persona delete ${base%.conf}' and create it again."
+            CF_FINDINGS=$((CF_FINDINGS + 1))
+            continue
+        fi
+        if [ -z "$P_name" ] || [ -z "$P_email" ]; then
+            echo "finding: ${base} lacks a name or email — the profile is damaged; inspect it or run 'git persona delete ${base%.conf}' and create it again."
+            CF_FINDINGS=$((CF_FINDINGS + 1))
+        fi
+    done
+
     # keyless-nested drift, evaluated over every folder of the profile.
     # the id and base dir are captured before any helper runs: nesting checks
     # load other profiles, and P_id would otherwise name the last one loaded
@@ -2708,43 +2739,92 @@ cmd_unassign() {
     return 1
 }
 
+# True when a core.sshCommand value is recognizably a persona pin: the exact
+# form use writes for some profile, the unquoted legacy form, or any command
+# carrying one of our generated key names.
+ssh_value_is_pin() {
+    local v="$1" conf
+    for conf in "${PROFILES_DIR}"/*.conf; do
+        [ -f "$conf" ] || continue
+        load_conf_valid "$conf" 2>/dev/null || continue
+        [ -n "$P_key_file" ] || continue
+        if ssh_command_matches "$v" "$P_key_file"; then
+            return 0
+        fi
+    done
+    case "$v" in
+        *id_ed25519_git_*) return 0 ;;
+    esac
+    return 1
+}
+
 cmd_unuse() {
     if ! git rev-parse --git-dir >/dev/null 2>&1; then
         die "Not a git repository. Run this from inside a repo."
     fi
-    # only values that verifiably came from a persona pin may be removed —
-    # anything else is the user's own configuration, and unuse in a repo that
-    # was never pinned must not delete it
-    local removed=0 k v matched
+    # removal keys on the pin record use writes: what the record says, when
+    # the value is unchanged since the pin. Without a record (older pins) the
+    # fallback is profile matching and our generated key names. Anything else
+    # is the user's own configuration and is named, not touched.
+    local rec_name rec_email rec_ssh have_record=0
+    rec_name="$(git config --local persona.pinned-name 2>/dev/null || true)"
+    rec_email="$(git config --local persona.pinned-email 2>/dev/null || true)"
+    rec_ssh="$(git config --local persona.pinned-sshcommand 2>/dev/null || true)"
+    if [ -n "$rec_name" ] || [ -n "$rec_email" ] || [ -n "$rec_ssh" ]; then
+        have_record=1
+    fi
+
+    local removed=0 k v rec is_pin
     for k in user.name user.email core.sshCommand; do
         v="$(git config --local --get "$k" 2>/dev/null || true)"
         [ -n "$v" ] || continue
-        matched=0
-        local conf
-        for conf in "${PROFILES_DIR}"/*.conf; do
-            [ -f "$conf" ] || continue
-            load_conf_valid "$conf" 2>/dev/null || continue
+        rec=""
+        case "$k" in
+            user.name)       rec="$rec_name" ;;
+            user.email)      rec="$rec_email" ;;
+            core.sshCommand) rec="$rec_ssh" ;;
+        esac
+        is_pin=0
+        if [ -n "$rec" ] && [ "$v" = "$rec" ]; then
+            is_pin=1
+        elif [ "$have_record" = 0 ]; then
             case "$k" in
-                user.name)       [ "$v" = "$P_name" ] && matched=1 ;;
-                user.email)      [ "$v" = "$P_email" ] && matched=1 ;;
-                core.sshCommand) [ "$v" = "ssh -i $P_key_file" ] && matched=1 ;;
+                user.name | user.email)
+                    local conf matched=0
+                    for conf in "${PROFILES_DIR}"/*.conf; do
+                        [ -f "$conf" ] || continue
+                        load_conf_valid "$conf" 2>/dev/null || continue
+                        if { [ "$k" = user.name ] && [ "$v" = "$P_name" ]; } ||
+                           { [ "$k" = user.email ] && [ "$v" = "$P_email" ]; }; then
+                            matched=1
+                            break
+                        fi
+                    done
+                    [ "$matched" = 1 ] && is_pin=1
+                    ;;
+                core.sshCommand)
+                    ssh_value_is_pin "$v" && is_pin=1
+                    ;;
             esac
-            [ "$matched" = 1 ] && break
-        done
-        if [ "$matched" = 1 ]; then
+        fi
+        if [ "$is_pin" = 1 ]; then
             git config --local --unset "$k" 2>/dev/null || true
             removed=1
         else
-            echo "Leaving $k = $v — it matches no profile, so it is yours, not a pin."
+            echo "Leaving $k = $v — it is yours, not a pin."
         fi
     done
+
+    # the record itself is ours in every case — stale records would mislead
+    # the next unuse
+    git config --local --remove-section persona 2>/dev/null || true
+
     if [ "$removed" = 1 ]; then
         echo "Pinned identity cleared. Folder rules apply again where they cover this repo."
     else
         echo "This repo carries no pinned identity — nothing to undo."
     fi
 }
-
 cmd_uninstall() {
     local assume_yes=0 arg
     for arg in "$@"; do
@@ -2757,21 +2837,52 @@ cmd_uninstall() {
 
     init
 
-    # inventory first: rules, profiles, seeds, keys — the user sees exactly
-    # what leaves and what stays before anything moves
-    local conf nrules=0 nprofiles=0 pf
+    if [ -e "$GITCONFIG" ] && [ ! -r "$GITCONFIG" ]; then
+        die "Error: $GITCONFIG exists but cannot be read — uninstall cannot verify what it would remove. Repair the permissions first."
+    fi
+
+    # inventory first — the scan parses the gitconfig with the same machinery
+    # check uses, so a space in HOME or an oddly-spelled path line counts the
+    # same way git reads them. A .conf that does not parse as one of ours is
+    # not provably ours: it is named and left alone.
+    scan_gitconfig_positions
+    local pi nrules=0 nprofiles=0 nforeign=0 nbackups=0 pf
+    for ((pi = 0; pi < SC_NPIF; pi++)); do
+        nrules=$((nrules + 1))
+    done
+    local conf foreign="" valid_profiles="" written_id base
     for conf in "${PROFILES_DIR}"/*.conf; do
         [ -f "$conf" ] || continue
-        nprofiles=$((nprofiles + 1))
+        base="${conf##*/}"; base="${base%.conf}"
+        written_id=""
+        if load_conf "$conf" 2>/dev/null; then
+            written_id="$P_id"
+        fi
+        if [ -n "$written_id" ] && [ "$written_id" = "$base" ]; then
+            nprofiles=$((nprofiles + 1))
+            valid_profiles="${valid_profiles}${base}
+"
+        else
+            nforeign=$((nforeign + 1))
+            foreign="${foreign}${conf}
+"
+        fi
     done
-    if [ -f "$GITCONFIG" ]; then
-        nrules=$(grep -c '\.config/git-persona/profiles/' "$GITCONFIG" 2>/dev/null || echo 0)
-    fi
+    local bk
+    for bk in "${PROFILES_DIR}"/../gitconfig.bak "${PROFILES_DIR}"/../gitconfig.bak.*; do
+        [ -f "$bk" ] || continue
+        nbackups=$((nbackups + 1))
+    done
 
     echo "git-persona uninstall will:"
     echo "  remove $nrules folder rule(s) from $GITCONFIG"
     echo "  remove the seeded [user]/[core] sections if they are still pristine"
     echo "  remove $nprofiles profile(s) in ${PROFILES_DIR}"
+    if [ "$nforeign" -gt 0 ]; then
+        echo "  LEAVE $nforeign file(s) that are not provably git-persona's:"
+        printf '%s' "$foreign" | while IFS= read -r f; do [ -n "$f" ] && echo "    $f"; done
+    fi
+    echo "  KEEP $nbackups backup(s) of your gitconfig in ${PROFILES_DIR%/*} — the newest is the way back if this went wrong"
     echo "  KEEP every SSH key in ${SSH_DIR} — removing them is your call, deliberately:"
     echo "    ls ${SSH_DIR}/id_ed25519_git_*"
     echo "It does not remove the git-persona script itself — delete the binary afterwards."
@@ -2787,54 +2898,57 @@ cmd_uninstall() {
         esac
     fi
 
-    # rules out first — a failure here leaves the profiles intact rather than
-    # dangling, same ordering delete uses. Rule removal keys on what the
-    # gitconfig itself points at, not on whether each conf still parses: a
-    # damaged or missing conf must not orphan its rules, or uninstall leaves
-    # silently-dead includes behind — the fault this command exists to end.
-    if [ -f "$GITCONFIG" ]; then
-        local target targets=""
-        # collect every distinct include target inside the profiles dir —
-        # tilde and absolute spellings both count
-        targets=$(sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*//p' "$GITCONFIG" | tr -d '\r' | while IFS= read -r target; do
-            case "$target" in
-                "~/.config/git-persona/profiles/"*|"${HOME}/.config/git-persona/profiles/"*)
-                    printf '%s\n' "$target" ;;
-            esac
-        done | sort -u)
-        for target in $targets; do
-            # path values expand ~/ git-side, and removal compares the
-            # expanded form — spell the target the way the parser will
-            case "$target" in
-                "~/"*) target="${HOME}/${target#\~/}" ;;
-            esac
-            remove_include_if "$target"
-        done
-    fi
+    # rules out first, keyed on what the scan parsed — never on conf state,
+    # never through word-splitting or a second parser
+    local target seen_targets="" base_phys
+    for ((pi = 0; pi < SC_NPIF; pi++)); do
+        target="${SC_PIF_PATH[$pi]}"
+        case "|$seen_targets" in
+            *"|${target}|"*) continue ;;
+        esac
+        seen_targets="${seen_targets}${target}|"
+        remove_include_if "$target" || \
+            err "Warning: removal of the rule for $target failed — verifying before touching anything else."
+    done
     prune_pristine_seeds
 
-    # delete only our own files — the folder may hold things we did not
-    # write, and rm -rf would take them with it. The folder itself goes only
-    # when nothing is left inside.
-    local f
-    for f in "${PROFILES_DIR}"/*.conf "${PROFILES_DIR}"/*.gitconfig; do
-        [ -f "$f" ] || continue
-        rm -f "$f"
-    done
+    # verification before deletion: if any persona rule survived, the safe
+    # state is rules plus profiles both present — say so and stop
+    scan_gitconfig_positions
+    if [ "$SC_NPIF" -gt 0 ]; then
+        err "Error: $SC_NPIF persona rule(s) could not be removed from $GITCONFIG — profiles are kept so nothing dangles. Remove the rules by hand or repair the file, then rerun."
+        return 1
+    fi
 
-    # backups of the user gitconfig are artifacts of this tool too — they
-    # pile up one per write, and uninstall leaves nothing behind
-    for f in "${PROFILES_DIR}"/../gitconfig.bak "${PROFILES_DIR}"/../gitconfig.bak.*; do
-        [ -f "$f" ] || continue
-        rm -f "$f"
+    # only files that are provably ours go away
+    local vid f
+    printf '%s' "$valid_profiles" | while IFS= read -r vid; do
+        [ -n "$vid" ] || continue
+        rm -f "${PROFILES_DIR}/${vid}.conf" "${PROFILES_DIR}/${vid}.gitconfig"
     done
-    rmdir "${PROFILES_DIR}" 2>/dev/null ||         err "Note: ${PROFILES_DIR} still holds files git-persona did not write — left in place."
+    # a .gitconfig whose conf was valid goes with it; one without is not
+    # provably ours and stays, named
+    local leftovers=""
+    for f in "${PROFILES_DIR}"/*.gitconfig "${PROFILES_DIR}"/*.conf; do
+        [ -f "$f" ] || continue
+        leftovers="${leftovers}${f}
+"
+    done
+    if [ -n "$leftovers" ]; then
+        echo "Left in ${PROFILES_DIR}, not provably written by git-persona:"
+        printf '%s' "$leftovers" | while IFS= read -r f; do [ -n "$f" ] && echo "  $f"; done
+    fi
+    rmdir "${PROFILES_DIR}" 2>/dev/null || true
+    # the data dir stays while it holds the backups or foreign files; it goes
+    # only when truly empty
     rmdir "${PROFILES_DIR%/*}" 2>/dev/null || true
     conf_cache_invalidate
-    echo "Uninstalled: rules, seeds and profiles removed; SSH keys kept."
-    echo "To finish: remove the git-persona script itself, and any keys you no longer want."
+    echo "Uninstalled: rules, seeds and profiles removed."
+    if [ "$nbackups" -gt 0 ]; then
+        echo "Backups of your gitconfig remain in ${PROFILES_DIR%/*} — delete them when you are sure you need none."
+    fi
+    echo "SSH keys were kept. To finish: remove the git-persona script itself, and any keys you no longer want."
 }
-
 cmd_check() {
     local fix=0
     case "${1:-}" in
