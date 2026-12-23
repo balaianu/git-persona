@@ -30,6 +30,7 @@ $(BINDIR):
 test:
 	@echo "Running test suite..."
 	@bash tests/test_basic.sh
+	@bash tests/test_prod.sh
 
 clean:
 	@echo "Nothing to clean."
