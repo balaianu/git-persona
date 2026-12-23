@@ -38,9 +38,12 @@ fi
 REF="${GIT_PERSONA_REF:-}"
 if [ -z "$REF" ]; then
     info "Resolving the latest release..."
-    REF="$($FETCH "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name":[^"]*"\([^"]*\)".*/\1/p' | head -1)"
+    # a failing lookup must not die in silence: with pipefail the assignment
+    # inherits curl's exit status and set -e would end the script — exit 22
+    # and no message — before any explanation could print
+    REF="$($FETCH "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name":[^"]*"\([^"]*\)".*/\1/p' | head -1 || true)"
     if [ -z "$REF" ]; then
-        error "Could not resolve the latest release. Pin one explicitly: GIT_PERSONA_REF=vX.Y.Z"
+        error "Could not resolve the latest release (network down, API limit, or no release published yet). Pin one explicitly: GIT_PERSONA_REF=vX.Y.Z"
     fi
 fi
 
@@ -54,10 +57,14 @@ trap 'rm -f "$TMP"' EXIT
 
 info "Downloading git-persona (${REF})..."
 URL="https://raw.githubusercontent.com/${REPO}/${REF}/src/${SCRIPT_NAME}"
-$FETCH "$URL" > "$TMP" || error "Failed to download from $URL"
+if ! $FETCH "$URL" > "$TMP" 2>/dev/null; then
+    error "Failed to download from $URL — the release may not exist or the connection dropped. The existing install is untouched."
+fi
 
-if ! bash -n "$TMP" 2>/dev/null || ! head -n 1 "$TMP" | grep -q '^#!.*bash'; then
-    error "Downloaded script failed verification. Installation aborted; existing install left untouched."
+# a connection cut mid-transfer can leave a prefix that still parses, so the
+# check demands the script's own tail marker, not just a valid beginning
+if ! bash -n "$TMP" 2>/dev/null || ! head -n 1 "$TMP" | grep -q '^#!.*bash' || ! tail -n 5 "$TMP" | grep -q 'main "\$@"'; then
+    error "Downloaded script is truncated or corrupt. Installation aborted; the existing install is untouched."
 fi
 
 # consistency check: the script's own VERSION must match the release tag —
@@ -72,8 +79,8 @@ case "$REF" in
         ;;
 esac
 
-chmod +x "$TMP"
-mv "$TMP" "${INSTALL_DIR}/${SCRIPT_NAME}"
+chmod +x "$TMP" || error "Could not mark the download executable. The existing install is untouched."
+mv "$TMP" "${INSTALL_DIR}/${SCRIPT_NAME}" || error "Could not move the script into ${INSTALL_DIR}. The existing install is untouched."
 
 # Check PATH
 case ":${PATH}:" in

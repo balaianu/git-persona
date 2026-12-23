@@ -27,8 +27,8 @@ uninstall:
 	@echo "Run 'git persona uninstall' FIRST if you want the folder rules and"
 	@echo "profiles removed too — doing it after this step needs a fresh copy."
 	@rm -f $(TARGET)
-	@echo "Done. Rules and profiles are untouched: without 'git persona uninstall'"
-	@echo "they keep applying, and the included files silently go missing."
+	@echo "Done. Rules and profiles are untouched: they keep working without the"
+	@echo "tool — the rules live in ~/.gitconfig itself, not in the binary."
 
 $(BINDIR):
 	@mkdir -p $(BINDIR)

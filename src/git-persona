@@ -120,6 +120,28 @@ valid_text() {
     [ -n "$1" ] && ! has_control_chars "$1"
 }
 
+# Every check a profile identity must pass, shared by create and edit:
+# control characters break the file formats, and angle brackets never survive
+# git's ident construction, so they can never verify.
+validate_identity() {
+    local name="$1" email="$2"
+    if ! valid_text "$name"; then
+        die "Error: name is empty or contains control characters."
+    fi
+    if ! valid_text "$email"; then
+        die "Error: email is empty or contains control characters."
+    fi
+    case "$name" in
+        *"<"*|*">"*) die "Error: name must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
+    esac
+    case "$email" in
+        *"<"*|*">"*) die "Error: email must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
+    esac
+    if ! printf '%s' "$email" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'; then
+        err "Warning: '$email' does not look like an email address."
+    fi
+}
+
 # The directory ends up inside a gitconfig section header, where quotes and
 # backslashes break parsing and glob characters silently widen the match.
 valid_gitdir() {
@@ -1586,23 +1608,7 @@ cmd_create() {
     if ! valid_id "$id"; then
         die "Error: profile ID '$id' is invalid. Use only letters, numbers, hyphens, and underscores."
     fi
-    if ! valid_text "$name"; then
-        die "Error: name is empty or contains control characters."
-    fi
-    if ! valid_text "$email"; then
-        die "Error: email is empty or contains control characters."
-    fi
-    # git strips angle brackets from names and emails when it builds an
-    # ident, so a profile carrying them could never match what git resolves
-    case "$name" in
-        *"<"*|*">"*) die "Error: name must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
-    esac
-    case "$email" in
-        *"<"*|*">"*) die "Error: email must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
-    esac
-    if ! printf '%s' "$email" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'; then
-        err "Warning: '$email' does not look like an email address."
-    fi
+    validate_identity "$name" "$email"
 
     if [ "${#positional[@]}" -ge 4 ]; then
         base_dir="${positional[3]}"
@@ -1665,6 +1671,10 @@ cmd_create() {
     RB_CONF="$conf_file"
     set -E
     trap rollback_create ERR
+    # a Ctrl-C or kill at the passphrase prompt must not leave a half-made
+    # profile that blocks every retry with "already exists"
+    trap 'rollback_create; exit 130' INT
+    trap 'rollback_create; exit 143' TERM
 
     write_profile_gitconfig "$profile_file" "$name" "$email" "$key_file"
 
@@ -1690,6 +1700,13 @@ cmd_create() {
                 mkdir -p "$SSH_DIR"
                 chmod 700 "$SSH_DIR"
             fi
+            # asymmetric leftovers must be judged BEFORE ssh-keygen runs:
+            # a lone .pub is not ours to overwrite, and once generation has
+            # replaced it the evidence — and the user's key — is gone
+            if [ -e "${key_file}.pub" ] && [ ! -e "$key_file" ]; then
+                rm -f "$RB_PROFILE" "$RB_CONF" 2>/dev/null
+                die "Error: ${key_file}.pub exists but the private key does not — refusing to overwrite what may be yours. Move it aside or use --no-ssh-key."
+            fi
             if [ "$interactive_passphrase" = true ]; then
                 echo "ssh-keygen will now ask for the passphrase — it is not stored anywhere."
                 ssh-keygen -t ed25519 -C "$email" -f "$key_file"
@@ -1699,12 +1716,6 @@ cmd_create() {
             fi
         else
             echo "SSH key already exists at $key_file"
-        fi
-        # asymmetric leftovers: a .pub without its private key is not ours to
-        # overwrite, and a missing .pub must not be advertised as existing
-        if [ -e "${key_file}.pub" ] && [ ! -e "$key_file" ]; then
-            rm -f "$RB_PROFILE" "$RB_CONF" 2>/dev/null
-            die "Error: ${key_file}.pub exists but the private key does not — refusing to overwrite what may be yours. Move it aside or use --no-ssh-key."
         fi
         if [ -e "$key_file" ] && [ ! -e "${key_file}.pub" ]; then
             err "Warning: ${key_file}.pub is missing — regenerate it with: ssh-keygen -y -f $key_file > ${key_file}.pub"
@@ -1718,7 +1729,7 @@ cmd_create() {
         err "Warning: a nested folder rule could not be fully ordered — your own include blocks the repair. Repos under the nested folder will use the wrong profile; run 'git persona check' for details."
     fi
 
-    trap - ERR
+    trap - ERR INT TERM
     set +E
 
     echo "Profile '$id' created."
@@ -1728,7 +1739,7 @@ cmd_create() {
         echo "  Public key:     ${key_file}.pub"
         if [ -f "${key_file}.pub" ]; then
             echo ""
-            echo "Add this public key to GitHub:"
+            echo "Add this public key to your git host:"
             cat "${key_file}.pub"
         fi
         echo ""
@@ -1967,36 +1978,91 @@ prune_pristine_seeds() {
     [ -f "$target" ] || return 0
     grep -q includeIf "$target" 2>/dev/null && return 0
 
+    # a seed block is [user] or [core] holding exactly the two keeper
+    # comments — no user keys. Strip the leading run of them, tolerant of the
+    # blank lines removal paths leave behind; anything else in the file, or
+    # one user key inside a section, is theirs and stays byte for byte.
     local seed1='	# Kept by git-persona: keys git config --global writes land here,'
     local seed2='	# above the profile rules, so profiles keep winning in their folders.'
 
     acquire_gitconfig_lock
     new_tmp_file
-    cp "$target" "$TMP_FILE"
 
-    local strips=0 l1 l2 l3 l4 tmp2
-    while [ "$strips" -lt 2 ]; do
-        # read returns nonzero at EOF, which is ordinary input here, not a failure
-        {
-            IFS= read -r l1 || true
-            IFS= read -r l2 || true
-            IFS= read -r l3 || true
-            IFS= read -r l4 || true
-        } < "$TMP_FILE"
-        case "$l1" in
-            "[user]" | "[core]") ;;
-            *) break ;;
+    local line state=want_header buffer="" blanks="" stripped=0 eat_blank=0
+    local nl=$'\n'
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$state" in
+            want_header)
+                if [ -z "${line//[[:space:]]/}" ]; then
+                    # the separator blank written in front of user content at
+                    # insert time belongs to the stripped block; blanks beyond
+                    # the first are the user's own spacing
+                    if [ "$eat_blank" = 1 ]; then
+                        eat_blank=0
+                        continue
+                    fi
+                    blanks="${blanks}${line}${nl}"
+                    continue
+                fi
+                eat_blank=0
+                case "$line" in
+                    "[user]" | "[core]")
+                        buffer="$line"
+                        state=want_seed1
+                        ;;
+                    *)
+                        # real content — the stripping run is over for good
+                        state=rest
+                        printf '%s' "$blanks" >> "$TMP_FILE"
+                        printf '%s\n' "$line" >> "$TMP_FILE"
+                        blanks=""
+                        ;;
+                esac
+                ;;
+            want_seed1)
+                if [ "$line" = "$seed1" ]; then
+                    buffer="${buffer}${nl}${line}"
+                    state=want_seed2
+                else
+                    state=rest
+                    printf '%s' "$blanks" >> "$TMP_FILE"
+                    printf '%s\n' "$buffer" >> "$TMP_FILE"
+                    printf '%s\n' "$line" >> "$TMP_FILE"
+                    blanks=""
+                fi
+                ;;
+            want_seed2)
+                if [ "$line" = "$seed2" ]; then
+                    # one pristine seed block absorbed — its leading blanks go
+                    # with it, which is why they were never flushed
+                    stripped=1
+                    blanks=""
+                    eat_blank=1
+                    state=want_header
+                else
+                    state=rest
+                    printf '%s' "$blanks" >> "$TMP_FILE"
+                    printf '%s\n' "$buffer" >> "$TMP_FILE"
+                    printf '%s\n' "$line" >> "$TMP_FILE"
+                    blanks=""
+                fi
+                ;;
+            rest)
+                printf '%s\n' "$line" >> "$TMP_FILE"
+                ;;
         esac
-        if [ "$l2" = "$seed1" ] && [ "$l3" = "$seed2" ] && [ -z "$l4" ]; then
-            tmp2="${TMP_FILE}.strip"
-            tail -n +5 "$TMP_FILE" > "$tmp2" && mv "$tmp2" "$TMP_FILE"
-            strips=$((strips + 1))
-        else
-            break
-        fi
-    done
+    done < "$target"
+    # EOF mid-block or trailing blanks of an unstripped block belong to the file
+    case "$state" in
+        want_seed1 | want_seed2)
+            printf '%s' "$blanks" >> "$TMP_FILE"
+            printf '%s\n' "$buffer" >> "$TMP_FILE"
+            ;;
+        want_header)
+            printf '%s' "$blanks" >> "$TMP_FILE"
+            ;;
+    esac
 
-    # commit no-ops when nothing changed, so an untouched file keeps its backup
     commit_gitconfig
     release_gitconfig_lock
 }
@@ -2043,7 +2109,7 @@ PROBE_INCN=0
 probe_resolve_include() {
     local val="$1" srcdir="$2"
     case "$val" in
-        ~/*) PINC_TARGET="${HOME}/${val#~/}"; return 0 ;;
+        "~/"*) PINC_TARGET="${HOME}/${val#\~/}"; return 0 ;;
         ~) PINC_TARGET="$HOME"; return 0 ;;
         ~*) return 1 ;;  # ~user expansion needs the passwd database; be honest instead
         /*) PINC_TARGET="$val"; return 0 ;;
@@ -2472,25 +2538,30 @@ PROBE_OUT_EOF
 run_audit() {
     check_emit_findings
 
-    # keyless-nested drift, evaluated over every folder of the profile
-    local conf pf cur_ssh expect_ssh pi
+    # keyless-nested drift, evaluated over every folder of the profile.
+    # the id and base dir are captured before any helper runs: nesting checks
+    # load other profiles, and P_id would otherwise name the last one loaded
+    # instead of the profile the finding is about
+    local conf pf cur_ssh expect_ssh pi this_id this_base
     for conf in "${PROFILES_DIR}"/*.conf; do
         [ -f "$conf" ] || continue
         load_conf_valid_cached "$conf" || continue
         [ -n "$P_key_file" ] && continue
-        pf="${PROFILES_DIR}/${P_id}.gitconfig"
+        this_id="$P_id"
+        this_base="$P_base_dir"
+        pf="${PROFILES_DIR}/${this_id}.gitconfig"
         [ -f "$pf" ] || continue
         cur_ssh="$(git config --file "$pf" core.sshCommand 2>/dev/null || true)"
-        if keyless_profile_nested "$pf" "$P_base_dir"; then
+        if keyless_profile_nested "$pf" "$this_base"; then
             expect_ssh="$(global_ssh_command)"
             expect_ssh="${expect_ssh:-ssh}"
             if [ "$cur_ssh" != "$expect_ssh" ]; then
-                echo "finding: keyless profile '${P_id}' is nested inside a keyed profile, but its core.sshCommand ('$cur_ssh') does not match the required '$expect_ssh'. Run 'git persona check --fix'."
+                echo "finding: keyless profile '${this_id}' is nested inside a keyed profile, but its core.sshCommand ('$cur_ssh') does not match the required '$expect_ssh'. Run 'git persona check --fix'."
                 CF_FINDINGS=$((CF_FINDINGS + 1))
                 CF_FIXABLE=$((CF_FIXABLE + 1))
             fi
         elif [ -n "$cur_ssh" ]; then
-            echo "finding: keyless profile '${P_id}' pins core.sshCommand without being nested — it hides your global SSH setup. Run 'git persona check --fix'."
+            echo "finding: keyless profile '${this_id}' pins core.sshCommand without being nested — it hides your global SSH setup. Run 'git persona check --fix'."
             CF_FINDINGS=$((CF_FINDINGS + 1))
             CF_FIXABLE=$((CF_FIXABLE + 1))
         fi
@@ -2537,6 +2608,9 @@ cmd_edit() {
         die "Usage: git-persona edit <id> [--name=<name>] [--email=<email>]"
     fi
     id="${positional[0]}"
+    if ! valid_id "$id"; then
+        die "Error: profile ID '$id' is invalid. Use only letters, numbers, hyphens, and underscores."
+    fi
     if ! profile_exists "$id"; then
         die "Profile '$id' not found."
     fi
@@ -2549,17 +2623,15 @@ cmd_edit() {
     local profile_file="${PROFILES_DIR}/${id}.gitconfig"
     [ -n "$new_name" ] && P_name="$new_name"
     [ -n "$new_email" ] && P_email="$new_email"
-    case "$P_name" in
-        *"<"*|*">"*) die "Error: name must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
-    esac
-    case "$P_email" in
-        *"<"*|*">"*) die "Error: email must not contain '<' or '>' — git removes them from idents, so this identity could never verify." ;;
-    esac
+    validate_identity "$P_name" "$P_email"
 
-    # rewrite both files in place: folders live in ~/.gitconfig rules that
-    # point at the profile file, so they survive untouched, and key_owned is
-    # carried over verbatim — the whole point of the command
-    write_profile_gitconfig "$profile_file" "$P_name" "$P_email" "$P_key_file"
+    # change only the identity keys, in place: the profile file is where a
+    # per-profile setting belongs, so users put things there — rewriting the
+    # file wholesale would silently delete them. git config --file edits
+    # surgically and preserves everything else byte for byte outside the keys.
+    git config --file "$profile_file" user.name "$P_name"
+    git config --file "$profile_file" user.email "$P_email"
+
     printf '%s\n' \
         "id=\"${id}\"" \
         "name=\"$(shell_escape "$P_name")\"" \
@@ -2570,6 +2642,11 @@ cmd_edit() {
         "key_owned=\"${P_key_owned}\"" > "$conf_file"
     conf_cache_invalidate
 
+    # a keyless profile nested in a keyed one carries a protective ssh pin;
+    # the rewrite paths that built it are not involved here, but the pin must
+    # still match the current nesting reality — resync like every mutation does
+    sync_all_keyless
+
     echo "Profile '$id' updated: ${P_name} <${P_email}>"
     echo "Note: repos already pinned with 'use' keep their old values — rerun 'git persona use $id' inside them to refresh."
 }
@@ -2579,14 +2656,31 @@ cmd_unassign() {
         die "Usage: git-persona unassign <id> <folder>"
     fi
     local id="$1" folder="$2"
+    if ! valid_id "$id"; then
+        die "Error: profile ID '$id' is invalid."
+    fi
     if ! profile_exists "$id"; then
         die "Profile '$id' not found."
     fi
     load_profile "$id" || die "Error: profile '$id' could not be read."
     case "$folder" in
-        "~/"*) folder="${HOME}/${folder#~/}" ;;
+        "~/"*) folder="${HOME}/${folder#\~/}" ;;
+    esac
+    # resolve exactly as use-folder does, so either spelling of the same
+    # folder finds its rule
+    case "$folder" in
+        /*) ;;
+        *) folder="$(pwd)/${folder}" ;;
     esac
     while [ "${folder%/}" != "$folder" ]; do folder="${folder%/}"; done
+    # canonical spelling: cd resolves ./, // and .. for folders that exist;
+    # for the rest, strip the lexical noise so either spelling of the same
+    # folder finds its rule and prints one way
+    if [ -d "$folder" ]; then
+        folder="$(cd "$folder" 2>/dev/null && pwd)"
+    else
+        folder="$(printf '%s' "$folder" | sed -e 's#/\./#/#g' -e 's#//\+#/#g' -e 's#/\.$##')"
+    fi
 
     # remove exactly the blocks that pair this folder with this profile —
     # both symlink forms, if the pair exists
@@ -2601,34 +2695,54 @@ cmd_unassign() {
     done
     if [ "$removed" = 1 ]; then
         normalize_gitconfig
+        # losing a folder can change which keyless profiles sit inside keyed
+        # ones — their protective pins follow the new reality
+        sync_all_keyless
         echo "Folder '$folder' unassigned from profile '$id'."
         if [ "$folder" = "$P_base_dir" ] || [ "$phys_form" = "$(dir_physical "$P_base_dir")" ]; then
             err "Warning: that was the profile's own base directory — it now applies nowhere until you 'use-folder' again."
         fi
-    else
-        echo "No rule for '$folder' points at profile '$id' — nothing to remove."
+        return 0
     fi
+    echo "No rule for '$folder' points at profile '$id' — nothing to remove."
+    return 1
 }
 
 cmd_unuse() {
     if ! git rev-parse --git-dir >/dev/null 2>&1; then
         die "Not a git repository. Run this from inside a repo."
     fi
-    local had=0 k
+    # only values that verifiably came from a persona pin may be removed —
+    # anything else is the user's own configuration, and unuse in a repo that
+    # was never pinned must not delete it
+    local removed=0 k v matched
     for k in user.name user.email core.sshCommand; do
-        if git config --local --get "$k" >/dev/null 2>&1; then
-            had=1
+        v="$(git config --local --get "$k" 2>/dev/null || true)"
+        [ -n "$v" ] || continue
+        matched=0
+        local conf
+        for conf in "${PROFILES_DIR}"/*.conf; do
+            [ -f "$conf" ] || continue
+            load_conf_valid "$conf" 2>/dev/null || continue
+            case "$k" in
+                user.name)       [ "$v" = "$P_name" ] && matched=1 ;;
+                user.email)      [ "$v" = "$P_email" ] && matched=1 ;;
+                core.sshCommand) [ "$v" = "ssh -i $P_key_file" ] && matched=1 ;;
+            esac
+            [ "$matched" = 1 ] && break
+        done
+        if [ "$matched" = 1 ]; then
+            git config --local --unset "$k" 2>/dev/null || true
+            removed=1
+        else
+            echo "Leaving $k = $v — it matches no profile, so it is yours, not a pin."
         fi
     done
-    if [ "$had" = 0 ]; then
+    if [ "$removed" = 1 ]; then
+        echo "Pinned identity cleared. Folder rules apply again where they cover this repo."
+    else
         echo "This repo carries no pinned identity — nothing to undo."
-        return 0
     fi
-    git config --local --unset user.name 2>/dev/null || true
-    git config --local --unset user.email 2>/dev/null || true
-    git config --local --unset core.sshCommand 2>/dev/null || true
-    echo "Repo-local identity cleared. Folder rules apply again where they cover this repo."
-    err "Note: values that predated the pin cannot be restored — git-persona does not record what 'use' overwrote."
 }
 
 cmd_uninstall() {
@@ -2674,16 +2788,48 @@ cmd_uninstall() {
     fi
 
     # rules out first — a failure here leaves the profiles intact rather than
-    # dangling, same ordering delete uses
-    for conf in "${PROFILES_DIR}"/*.conf; do
-        [ -f "$conf" ] || continue
-        load_conf_valid "$conf" || continue
-        pf="${PROFILES_DIR}/${P_id}.gitconfig"
-        remove_include_if "$pf"
-    done
+    # dangling, same ordering delete uses. Rule removal keys on what the
+    # gitconfig itself points at, not on whether each conf still parses: a
+    # damaged or missing conf must not orphan its rules, or uninstall leaves
+    # silently-dead includes behind — the fault this command exists to end.
+    if [ -f "$GITCONFIG" ]; then
+        local target targets=""
+        # collect every distinct include target inside the profiles dir —
+        # tilde and absolute spellings both count
+        targets=$(sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*//p' "$GITCONFIG" | tr -d '\r' | while IFS= read -r target; do
+            case "$target" in
+                "~/.config/git-persona/profiles/"*|"${HOME}/.config/git-persona/profiles/"*)
+                    printf '%s\n' "$target" ;;
+            esac
+        done | sort -u)
+        for target in $targets; do
+            # path values expand ~/ git-side, and removal compares the
+            # expanded form — spell the target the way the parser will
+            case "$target" in
+                "~/"*) target="${HOME}/${target#\~/}" ;;
+            esac
+            remove_include_if "$target"
+        done
+    fi
     prune_pristine_seeds
 
-    rm -rf "${PROFILES_DIR}"
+    # delete only our own files — the folder may hold things we did not
+    # write, and rm -rf would take them with it. The folder itself goes only
+    # when nothing is left inside.
+    local f
+    for f in "${PROFILES_DIR}"/*.conf "${PROFILES_DIR}"/*.gitconfig; do
+        [ -f "$f" ] || continue
+        rm -f "$f"
+    done
+
+    # backups of the user gitconfig are artifacts of this tool too — they
+    # pile up one per write, and uninstall leaves nothing behind
+    for f in "${PROFILES_DIR}"/../gitconfig.bak "${PROFILES_DIR}"/../gitconfig.bak.*; do
+        [ -f "$f" ] || continue
+        rm -f "$f"
+    done
+    rmdir "${PROFILES_DIR}" 2>/dev/null ||         err "Note: ${PROFILES_DIR} still holds files git-persona did not write — left in place."
+    rmdir "${PROFILES_DIR%/*}" 2>/dev/null || true
     conf_cache_invalidate
     echo "Uninstalled: rules, seeds and profiles removed; SSH keys kept."
     echo "To finish: remove the git-persona script itself, and any keys you no longer want."
@@ -3206,15 +3352,24 @@ command_usage() {
 USAGE_EOF
 }
 
-# git 2.13 is the floor: includeIf arrived there. Check once per invocation,
-# quietly skipping the ancient-version corner cases of git --version parsing
-# by comparing with sort -V, which every platform with git also has.
+# git 2.13 is the floor: includeIf arrived there. The comparison is plain
+# bash arithmetic — sort -V is a GNU extension and simply absent on macOS,
+# where the gate must do its most important work.
 git_version_ok() {
     command -v git >/dev/null 2>&1 || return 1
-    local v
-    v="$(git --version 2>/dev/null | sed 's/[^0-9.]*//;s/[^0-9.]*$//')"
-    [ -n "$v" ] || return 1
-    [ "$(printf '2.13\n%s\n' "$v" | sort -V | head -1)" = "2.13" ]
+    local v major minor
+    v="$(git --version 2>/dev/null)"
+    v="${v#git version }"
+    case "$v" in
+        *.*.*) ;;
+        *) return 1 ;;
+    esac
+    major="${v%%.*}"
+    minor="${v#*.}"; minor="${minor%%.*}"
+    case "$major" in *[!0-9]*) return 1 ;; esac
+    case "$minor" in *[!0-9]*) return 1 ;; esac
+    [ "$major" -gt 2 ] && return 0
+    [ "$major" -eq 2 ] && [ "$minor" -ge 13 ]
 }
 
 main() {
@@ -3235,7 +3390,7 @@ main() {
             esac
             ;;
     esac
-    case "$1" in
+    case "${1:-}" in
         list|current|skill)
             if [ $# -gt 1 ]; then
                 die "Error: '$1' takes no arguments."

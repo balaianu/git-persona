@@ -4,11 +4,7 @@
 >
 > Automatically switch Git name, email, and SSH key based on repository location using Git's built-in `includeIf` feature.
 
-[![Tests](https://github.com/balaianu/git-persona/actions/workflows/tests.yml/badge.svg)](https://github.com/balaianu/git-persona/actions/workflows/tests.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Version](https://img.shields.io/github/v/release/balaianu/git-persona?color=green)](https://github.com/balaianu/git-persona/releases)
-[![Bash](https://img.shields.io/badge/bash-3.2%2B-green.svg)](https://www.gnu.org/software/bash/)
-[![Buy Me A Coffee](https://img.shields.io/badge/☕-Buy%20Me%20A%20Coffee-yellow)](https://buymeacoffee.com/balaianu)
+[![Tests](https://github.com/balaianu/git-persona/actions/workflows/tests.yml/badge.svg)](https://github.com/balaianu/git-persona/actions/workflows/tests.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT) [![Version](https://img.shields.io/github/v/release/balaianu/git-persona?color=green)](https://github.com/balaianu/git-persona/releases) [![Bash](https://img.shields.io/badge/bash-3.2%2B-green.svg)](https://www.gnu.org/software/bash/) [![Buy Me A Coffee](https://img.shields.io/badge/☕-Buy%20Me%20A%20Coffee-yellow)](https://buymeacoffee.com/balaianu)
 
 ## Install
 

@@ -19,10 +19,7 @@ Run the full test suite:
 make test
 ```
 
-This runs both suites: `tests/test_basic.sh` (the original behavior contract)
-and `tests/test_prod.sh` (the production-readiness batch). CI runs them on
-ubuntu, macOS — where the bash 3.2 compatibility requirement is real, not
-aspirational — and Alpine/musl. Or directly:
+This runs both suites: `tests/test_basic.sh` (the original behavior contract) and `tests/test_prod.sh` (the production-readiness batch). CI runs them on ubuntu, macOS — where the bash 3.2 compatibility requirement is real, not aspirational — and Alpine/musl. Or directly:
 
 ```bash
 bash tests/test_basic.sh
@@ -56,11 +53,7 @@ The test suite uses an isolated temp directory as `HOME`, so it won't touch your
 
 ## The home isolation rule
 
-Every test, repro, and manual experiment must run with a throwaway `HOME`.
-The suites create per-case temporary homes and carry a dead-man's switch that
-aborts if the test `HOME` is empty or equal to the real one. If you write a
-manual repro in your own shell, capture the real home first, set the test
-home in the same breath as creating it, and put the guard at the top:
+Every test, repro, and manual experiment must run with a throwaway `HOME`. The suites create per-case temporary homes and carry a dead-man's switch that aborts if the test `HOME` is empty or equal to the real one. If you write a manual repro in your own shell, capture the real home first, set the test home in the same breath as creating it, and put the guard at the top:
 
 ```bash
 REAL_HOME="$HOME"
@@ -68,19 +61,16 @@ export HOME=$(mktemp -d)
 [ -n "$HOME" ] && [ "$HOME" != "$REAL_HOME" ] || exit 1
 ```
 
-Never let a repro write `~/` unqualified. The tool edits identity
-configuration, so a mistake in this discipline overwrites real files with no
-backup.
+Never let a repro write `~/` unqualified. The tool edits identity configuration, so a mistake in this discipline overwrites real files with no backup.
 
 ## Portability
 
-bash 3.2+ only: no associative arrays, no `mapfile`, no `${var,,}` case
-operations, no negative array indexing. Use the existing helpers.
+bash 3.2+ only: no associative arrays, no `mapfile`, no `${var,,}` case operations, no negative array indexing. Use the existing helpers.
 
 ## Code style
 
 - Use `bash` with `set -euo pipefail`
-- Use pure bash for text manipulation (no sed, awk, Python, or jq)
+- Prefer pure bash for text manipulation in hot paths — the audit loop forks once per external command, and fork cost dominates — but standard unix tools (sed, sort, tr, grep) are fine where clarity wins; never Python, jq, or awk
 - Profile metadata is stored as `key="value"` files that are parsed, never sourced, by the script
 - Keep functions small and focused
 - Use `local` variables inside functions
@@ -99,8 +89,4 @@ Open an issue on GitHub with:
 
 ## Linting
 
-CI runs [shellcheck](https://www.shellcheck.net/) at warning severity on
-`src/git-persona`. Run it before submitting — the tree is clean today and
-should stay that way. Where a warning is wrong by design (the script parses
-tilde strings as data, for instance), prefer a targeted file-level disable
-with a comment explaining why over contorting correct code.
+CI runs [shellcheck](https://www.shellcheck.net/) at warning severity on `src/git-persona`. Run it before submitting — the tree is clean today and should stay that way. Where a warning is wrong by design (the script parses tilde strings as data, for instance), prefer a targeted file-level disable with a comment explaining why over contorting correct code.

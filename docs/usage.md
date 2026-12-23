@@ -32,11 +32,13 @@ Profile 'work' created.
   SSH key:        /home/user/.ssh/id_ed25519_git_work
   Public key:     /home/user/.ssh/id_ed25519_git_work.pub
 
-Add this public key to GitHub:
+Add this public key to your git host:
 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5...
 
 Put repos under /home/user/dev/work to automatically use this profile.
 ```
+
+The generated key has no passphrase by default, so scripts and agents work unattended — the output says so when the key is made. Pass `--ssh-passphrase` to have ssh-keygen prompt for one instead, or add one later with `ssh-keygen -p -f ~/.ssh/id_ed25519_git_<id>`.
 
 Example without SSH key:
 
@@ -146,15 +148,9 @@ Show which profile applies to the current directory.
 git persona current
 ```
 
-The command judges what git actually resolves in this repo — `git var
-GIT_AUTHOR_IDENT` and the committer, environment variables and repo config
-included — never the profile's stored values. When a folder rule applies but
-the resolved identity or SSH command differs, the output shows both sides and
-names the source file or environment variable.
+The command judges what git actually resolves in this repo — `git var GIT_AUTHOR_IDENT` and the committer, environment variables and repo config included — never the profile's stored values. When a folder rule applies but the resolved identity or SSH command differs, the output shows both sides and names the source file or environment variable.
 
-Exit codes: 0 — the profile that applies here is what git will really use (or,
-outside a repo, a profile would apply); 1 — a profile applies but the resolved
-identity or SSH command diverges from it; 2 — no profile applies here.
+Exit codes: 0 — the profile that applies here is what git will really use (or, outside a repo, a profile would apply); 1 — a profile applies but the resolved identity or SSH command diverges from it; 2 — no profile applies here.
 
 ### `uninstall`
 
@@ -169,22 +165,16 @@ The binary itself is removed separately (`rm ~/.local/bin/git-persona` or `make 
 
 ### `check`
 
-Audit the setup for the ways a profile can silently lose: ordering inversions,
-dangling rules, missing keys, keyless SSH drift, and global `author.*` /
-`committer.*` overrides. The audit asks git what identity actually resolves in
-every ruled folder rather than inferring from file positions.
+Audit the setup for the ways a profile can silently lose: ordering inversions, dangling rules, missing keys, keyless SSH drift, and global `author.*` / `committer.*` overrides. The audit asks git what identity actually resolves in every ruled folder rather than inferring from file positions.
 
 ```bash
 git persona check
 git persona check --fix
 ```
 
-`--fix` repairs the mechanical cases (rule ordering, dangling rules, keyless
-SSH drift) and reports what remains for manual repair. Repairs never cross
-your own `include`/`includeIf` sections.
+`--fix` repairs the mechanical cases (rule ordering, dangling rules, keyless SSH drift) and reports what remains for manual repair. Repairs never cross your own `include`/`includeIf` sections.
 
-Exit codes: 0 — no problems found; 1 — findings remain (the output says whether
-`--fix` can repair them); 2 — the audit itself could not run.
+Exit codes: 0 — no problems found; 1 — findings remain (the output says whether `--fix` can repair them); 2 — the audit itself could not run.
 
 ### `version`
 
@@ -219,7 +209,7 @@ git persona create work "Work Name" work@example.com ~/dev/work
 git persona create personal "Personal Name" personal@example.com ~/dev/personal
 ```
 
-2. Add the printed SSH public keys to the corresponding GitHub accounts.
+2. Add the printed SSH public keys to the corresponding accounts on your git host (GitHub, GitLab, Bitbucket, your own server — wherever the identities live). Verify each with `ssh -T git@<host>` before the first clone.
 
 3. Clone repos into the right folders:
 

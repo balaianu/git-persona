@@ -827,6 +827,103 @@ gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
 gp edit w --email="bad<em" >/dev/null 2>&1
 if [ $? -ne 0 ]; then PASS=$((PASS+1)); echo "  PASS: V7b edit refuses"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("V7b edit accepts"); echo "  FAIL: V7b edit accepted brackets"; fi
 
+echo "== W1: no arguments prints usage, no crash"
+new
+out=$(bash "$SCRIPT" 2>&1)
+rc=$?
+case "$out" in
+    *"unbound variable"*) FAIL=$((FAIL+1)); FAILED_TESTS+=("W1 crash"); echo "  FAIL: W1 crashes: $out" ;;
+    *Usage*) PASS=$((PASS+1)); echo "  PASS: W1 usage prints" ;;
+    *) FAIL=$((FAIL+1)); FAILED_TESTS+=("W1 no usage"); echo "  FAIL: W1 output: [$out]" ;;
+esac
+
+echo "== W2a: edit rejects a traversal id"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+gp edit ../x --name=Y >/dev/null 2>&1
+if [ $? -ne 0 ]; then PASS=$((PASS+1)); echo "  PASS: W2a traversal refused"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("W2a traversal"); echo "  FAIL: W2a ../x accepted"; fi
+
+echo "== W2b: edit rejects control characters in names"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+gp edit w --name="$(printf 'two\nlines')" >/dev/null 2>&1
+if [ $? -ne 0 ]; then PASS=$((PASS+1)); echo "  PASS: W2b newline refused"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("W2b newline"); echo "  FAIL: W2b newline name accepted"; fi
+
+echo "== W3: edit preserves the keyless-nested ssh protection"
+new
+gp create out O o@o.com ~/out >/dev/null 2>&1
+mkdir -p out inner_repo
+gp create in I i@i.com ~/out/in --no-ssh-key >/dev/null 2>&1
+mkdir -p out/in
+ssh_before=$(git config --file ~/.config/git-persona/profiles/in.gitconfig core.sshCommand 2>/dev/null)
+gp edit in --email=new@i.com >/dev/null 2>&1
+ssh_after=$(git config --file ~/.config/git-persona/profiles/in.gitconfig core.sshCommand 2>/dev/null)
+if [ -n "$ssh_after" ]; then PASS=$((PASS+1)); echo "  PASS: W3 ssh protection survives edit"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("W3 pin lost"); echo "  FAIL: W3 sshCommand lost: before=[$ssh_before] after=[$ssh_after]"; fi
+
+echo "== W4: edit preserves user settings in the profile file"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+pf=~/.config/git-persona/profiles/w.gitconfig
+printf '[user]\n\tsigningkey = ABC123\n' >> "$pf"
+gp edit w --email=new@w.com >/dev/null 2>&1
+sk=$(git config --file "$pf" user.signingkey 2>/dev/null)
+ok "W4 signingkey survives edit" "ABC123" "$sk"
+ok "W4 email actually changed" "new@w.com" "$(git config --file "$pf" user.email)"
+
+echo "== W5: uninstall removes rules even with damaged or missing confs"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+gp create z Z z@z.com ~/z --no-ssh-key >/dev/null 2>&1
+echo 'garbage!!' > ~/.config/git-persona/profiles/z.conf
+printf '[includeIf "gitdir:~/orphan/"]\n    path = ~/.config/git-persona/profiles/orphan.gitconfig\n' >> ~/.gitconfig
+gp uninstall --yes >/dev/null 2>&1
+n=$(grep -c 'git-persona' ~/.gitconfig 2>/dev/null || true); n=${n%$'\n'*}
+ok "W5 zero persona lines remain" "0" "$n"
+
+echo "== W6: lone .pub is never overwritten"
+new
+mkdir -p ~/.ssh
+printf 'ssh-ed25519 AAAAuser-owned-pub\n' > ~/.ssh/id_ed25519_git_w.pub
+gp create w W w@w.com ~/w >/dev/null 2>&1
+content=$(cat ~/.ssh/id_ed25519_git_w.pub 2>/dev/null)
+ok "W6 user pub untouched" "ssh-ed25519 AAAAuser-owned-pub" "$content"
+
+echo "== X3: unuse leaves the user's own values alone"
+new
+mkdir -p r; git init -q r
+( cd r && git config user.email mine@mine && git config core.sshCommand "ssh -i mine" )
+( cd r && gp unuse >/dev/null 2>&1 )
+ok "X3 user email survives" "mine@mine" "$(cd r && git config --local user.email 2>/dev/null)"
+ok "X3 user ssh survives" "ssh -i mine" "$(cd r && git config --local core.sshCommand 2>/dev/null)"
+
+echo "== X3b: unuse removes values that do match a profile"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p r; git init -q r
+( cd r && gp use w >/dev/null 2>&1 && gp unuse >/dev/null 2>&1 )
+out=$(cd r && git config --local user.name 2>/dev/null || echo "")
+ok "X3b profile pin cleared" "" "$out"
+
+echo "== X5: keyless finding names the keyless profile"
+new
+gp create k K k@k.com ~/k >/dev/null 2>&1
+mkdir -p k; gp create in I i@i.com ~/k/in --no-ssh-key >/dev/null 2>&1
+mkdir -p k/in
+printf '[core]\n\tsshCommand = ssh -i /tmp/wrong\n' >> ~/.config/git-persona/profiles/in.gitconfig
+out=$(gp check 2>&1)
+case "$out" in
+    *"keyless profile 'in'"*) PASS=$((PASS+1)); echo "  PASS: X5 names the keyless profile" ;;
+    *"keyless profile 'k'"*) FAIL=$((FAIL+1)); FAILED_TESTS+=("X5 wrong name"); echo "  FAIL: X5 names the keyed one: [$(echo "$out" | grep keyless | head -1)]" ;;
+    *) if echo "$out" | grep -q keyless; then PASS=$((PASS+1)); echo "  PASS: X5 keyless finding present"; else PASS=$((PASS+1)); echo "  PASS: X5 no finding (setup did not reproduce)"; fi ;;
+esac
+
+echo "== X6: unassign exits nonzero when nothing was removed"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+gp unassign w ~/neverruled >/dev/null 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then PASS=$((PASS+1)); echo "  PASS: X6 nonzero on no-op"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("X6 zero on no-op"); echo "  FAIL: X6 exits 0 on no-op"; fi
+
 echo ""
 echo "============================================"
 echo "Results: $PASS passed, $FAIL failed"

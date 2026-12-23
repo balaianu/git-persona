@@ -116,12 +116,7 @@ make install PREFIX=/usr/local
 git persona uninstall
 ```
 
-One command removes every folder rule from `~/.gitconfig`, the seeded
-sections if still pristine, and all profiles — listing what will go and
-asking first. SSH keys are kept deliberately. Removing the data directory by
-hand instead is a hazard: the includeIf rules stay behind, git silently
-ignores the missing files, and every repo falls back to the global identity
-with no error.
+One command removes every folder rule from `~/.gitconfig`, the seeded sections if still pristine, and all profiles — listing what will go and asking first. SSH keys are kept deliberately. Removing the data directory by hand instead is a hazard: the includeIf rules stay behind, git silently ignores the missing files, and every repo falls back to the global identity with no error.
 
 ## Dependencies
 
@@ -131,18 +126,10 @@ with no error.
 - **git** 2.13+ — for `includeIf` support and config manipulation
 - **openssh** — for `ssh-keygen` to generate SSH keys
 
-No Python, no jq, no sed, no extra packages needed. Works on any Linux (including Alpine) and macOS.
+Beyond bash itself it needs only the standard unix userland — sed, sort, tr, grep — which every Linux (including Alpine) and macOS already has. Works on any Linux and macOS.
 
 ## Commit signing
 
-git-persona does not manage commit signing. A global `user.signingkey` stays
-active in every profile, which links the identities the tool keeps apart: a
-work commit signed with the personal key names its owner either way.
+git-persona does not manage commit signing. A global `user.signingkey` stays active in every profile, which links the identities the tool keeps apart: a work commit signed with the personal key names its owner either way.
 
-To sign differently per profile, use your own `includeIf` blocks placed after
-the persona rules in `~/.gitconfig` — git-persona never reorders user-owned
-sections across its own. Inside the included file set `user.signingkey` (and
-`commit.gpgsign` if it is off globally). The folder rules in effect for a
-repo are exactly what `git persona check` and `git persona current` audit, so
-a signing override that changes the commit identity is reported, while one
-that only changes the key is not.
+To sign differently per profile, use your own `includeIf` blocks placed after the persona rules in `~/.gitconfig` — git-persona never reorders user-owned sections across its own. Inside the included file set `user.signingkey` (and `commit.gpgsign` if it is off globally). The folder rules in effect for a repo are exactly what `git persona check` and `git persona current` audit, so a signing override that changes the commit identity is reported, while one that only changes the key is not.
