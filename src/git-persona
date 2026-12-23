@@ -1419,6 +1419,8 @@ ordering_violation_exists() {
 # are read line by line: a space in "My Projects" is ordinary data, and word
 # splitting would also expand glob characters.
 keyless_nested() {
+    # question-answering loader: the P_* names stay local, see ssh_value_is_pin
+    local P_id P_name P_email P_base_dir P_key_file P_profile_file P_key_owned P_conf_id
     local dir="$1" exclude_file="$2"
     local conf phys kd
     dir_physical_memo "$dir"
@@ -1447,6 +1449,8 @@ KEYLESS_EOF
 
 # True when any folder ruled by the keyless profile nests inside a keyed one.
 keyless_profile_nested() {
+    # question-answering loader: the P_* names stay local, see ssh_value_is_pin
+    local P_id P_name P_email P_base_dir P_key_file P_profile_file P_key_owned P_conf_id
     local profile_file="$1" base_dir="$2"
     local fd
     persona_dirs_for "$profile_file"
@@ -1487,6 +1491,8 @@ sync_keyless_ssh() {
 # when any profile or folder rule appears or disappears, so create,
 # use-folder and delete all re-evaluate the whole set.
 sync_all_keyless() {
+    # writes and reloads profiles as a side effect — localize, see ssh_value_is_pin
+    local P_id P_name P_email P_base_dir P_key_file P_profile_file P_key_owned P_conf_id
     local conf pf
     for conf in "${PROFILES_DIR}"/*.conf; do
         [ -f "$conf" ] || continue
@@ -1873,6 +1879,22 @@ cmd_delete() {
     fi
 }
 
+# True when a name or email value matches some existing profile — the
+# question-answering shape, localized so the loads cannot leak into callers.
+value_matches_a_profile() {
+    local P_id P_name P_email P_base_dir P_key_file P_profile_file P_key_owned P_conf_id
+    local key="$1" v="$2" conf
+    for conf in "${PROFILES_DIR}"/*.conf; do
+        [ -f "$conf" ] || continue
+        load_conf_valid "$conf" 2>/dev/null || continue
+        case "$key" in
+            user.name)  [ "$v" = "$P_name" ] && return 0 ;;
+            user.email) [ "$v" = "$P_email" ] && return 0 ;;
+        esac
+    done
+    return 1
+}
+
 cmd_use() {
     if [ $# -ne 1 ]; then
         die "Usage: git-persona use <id>"
@@ -1894,52 +1916,83 @@ cmd_use() {
 
     load_profile "$id" || die "Error: profile '$id' could not be read."
     require_complete_profile "$id"
+    # everything the write needs is captured now: the notice below loads
+    # other profiles to judge what is a pin, and the globals must not be
+    # trusted across that no matter how the helpers are written
+    local use_name="$P_name" use_email="$P_email" use_key_file="$P_key_file"
 
     # replacing the user's own local values is irreversible — the pin record
     # covers only what the pin wrote — so say what was there, once, in
-    # writing, for anything that is not already a persona pin
-    local oldv
-    for oldv in user.name user.email core.sshCommand; do
-        local cur
-        cur="$(git config --local --get "$oldv" 2>/dev/null || true)"
+    # writing, for anything that is not already a persona pin. The ssh note
+    # is deferred until the key decision is made, so a keyless profile says
+    # its piece exactly once.
+    local k cur ispin ssh_note=""
+    for k in user.name user.email; do
+        cur="$(git config --local --get "$k" 2>/dev/null || true)"
         [ -n "$cur" ] || continue
-        local ispin=0
-        case "$oldv" in
+        ispin=0
+        case "$k" in
             user.name)  [ "$cur" = "$(git config --local persona.pinned-name 2>/dev/null)" ] && ispin=1 ;;
             user.email) [ "$cur" = "$(git config --local persona.pinned-email 2>/dev/null)" ] && ispin=1 ;;
-            core.sshCommand)
-                [ "$cur" = "$(git config --local persona.pinned-sshcommand 2>/dev/null)" ] && ispin=1
-                [ "$ispin" = 0 ] && ssh_value_is_pin "$cur" && ispin=1
-                ;;
         esac
+        # older pins carry no record — match against the profiles themselves
+        if [ "$ispin" = 0 ] && ! git config --local persona.pinned-name >/dev/null 2>&1; then
+            value_matches_a_profile "$k" "$cur" && ispin=1
+        fi
         if [ "$ispin" = 0 ]; then
-            echo "Note: replacing local $oldv = $cur — it is not a persona pin, and use cannot restore it. Write it down if it matters."
+            echo "Note: replacing local $k = $cur — it is not a persona pin, and use cannot restore it. Write it down if it matters."
         fi
     done
+    cur="$(git config --local --get core.sshCommand 2>/dev/null || true)"
+    if [ -n "$cur" ]; then
+        ispin=0
+        [ "$cur" = "$(git config --local persona.pinned-sshcommand 2>/dev/null)" ] && ispin=1
+        [ "$ispin" = 0 ] && ssh_value_is_pin "$cur" && ispin=1
+        [ "$ispin" = 0 ] && ssh_note="$cur"
+    fi
 
-    git config user.name "$P_name"
-    git config user.email "$P_email"
+    git config user.name "$use_name"
+    git config user.email "$use_email"
     local pinned_ssh=""
-    if [ -n "$P_key_file" ] && [ -f "$P_key_file" ]; then
-        pinned_ssh="$(ssh_command_for "$P_key_file")"
+    if [ -n "$use_key_file" ] && [ -f "$use_key_file" ]; then
+        pinned_ssh="$(ssh_command_for "$use_key_file")"
         git config core.sshCommand "$pinned_ssh"
+        if [ -n "$ssh_note" ]; then
+            echo "Note: replacing local core.sshCommand = $ssh_note — it is not a persona pin, and use cannot restore it. Write it down if it matters."
+        fi
     else
-        if [ -n "$P_key_file" ]; then
-            err "Warning: SSH key $P_key_file not found; core.sshCommand was not set."
+        if [ -n "$use_key_file" ]; then
+            err "Warning: SSH key $use_key_file not found; core.sshCommand was not set."
         fi
-        # Clear any previous sshCommand so we don't push with a stale key —
-        # and say so: it may have been the user's own, not ours
-        if git config --get core.sshCommand >/dev/null 2>&1; then
+        # Clear any previous sshCommand so we don't push with a stale key.
+        # The note depends on whose it was: ours needs no rescue, the user's
+        # is named once with its value.
+        if [ -n "$cur" ]; then
             git config --unset core.sshCommand 2>/dev/null || true
-            echo "Note: the repo's previous core.sshCommand was cleared — profile '$id' has no key. Set it again by hand if it was your own."
+            if [ -n "$ssh_note" ]; then
+                echo "Note: replacing local core.sshCommand = $ssh_note — it is not a persona pin, and use cannot restore it. Write it down if it matters."
+            fi
         fi
+    fi
+
+    # readback: the repo must now carry exactly what was requested — a wrong
+    # write must fail loudly here rather than surface in someone's commit
+    local rb_name rb_email rb_ssh
+    rb_name="$(git config --local user.name 2>/dev/null || true)"
+    rb_email="$(git config --local user.email 2>/dev/null || true)"
+    rb_ssh="$(git config --local core.sshCommand 2>/dev/null || true)"
+    if [ "$rb_name" != "$use_name" ] || [ "$rb_email" != "$use_email" ]; then
+        die "Error: the repo does not carry profile '$id' after writing ($rb_name <$rb_email>) — refusing to report success."
+    fi
+    if [ -n "$pinned_ssh" ] && [ "$rb_ssh" != "$pinned_ssh" ]; then
+        die "Error: the repo's core.sshCommand is not the profile's key after writing — refusing to report success."
     fi
 
     # record exactly what was pinned, so unuse can tell pin from user edit
     # even after the profile itself is deleted
     git config persona.profile "$id"
-    git config persona.pinned-name "$P_name"
-    git config persona.pinned-email "$P_email"
+    git config persona.pinned-name "$use_name"
+    git config persona.pinned-email "$use_email"
     if [ -n "$pinned_ssh" ]; then
         git config persona.pinned-sshcommand "$pinned_ssh"
     else
@@ -1948,7 +2001,6 @@ cmd_use() {
 
     echo "Profile '$id' applied to current repo."
 }
-
 cmd_use_folder() {
     if [ $# -ne 2 ]; then
         die "Usage: git-persona use-folder <id> <folder>"
@@ -2765,6 +2817,10 @@ cmd_unassign() {
 # form use writes for some profile, the unquoted legacy form, or any command
 # carrying one of our generated key names.
 ssh_value_is_pin() {
+    # this helper loads profiles only to answer its question — the P_* names
+    # are localized so the loads cannot overwrite whatever the caller is
+    # holding (bash scopes dynamically; the nested loads land in these copies)
+    local P_id P_name P_email P_base_dir P_key_file P_profile_file P_key_owned P_conf_id
     local v="$1" conf
     for conf in "${PROFILES_DIR}"/*.conf; do
         [ -f "$conf" ] || continue
@@ -2812,17 +2868,7 @@ cmd_unuse() {
         elif [ "$have_record" = 0 ]; then
             case "$k" in
                 user.name | user.email)
-                    local conf matched=0
-                    for conf in "${PROFILES_DIR}"/*.conf; do
-                        [ -f "$conf" ] || continue
-                        load_conf_valid "$conf" 2>/dev/null || continue
-                        if { [ "$k" = user.name ] && [ "$v" = "$P_name" ]; } ||
-                           { [ "$k" = user.email ] && [ "$v" = "$P_email" ]; }; then
-                            matched=1
-                            break
-                        fi
-                    done
-                    [ "$matched" = 1 ] && is_pin=1
+                    value_matches_a_profile "$k" "$v" && is_pin=1
                     ;;
                 core.sshCommand)
                     ssh_value_is_pin "$v" && is_pin=1

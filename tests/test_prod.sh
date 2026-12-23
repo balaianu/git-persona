@@ -1006,6 +1006,51 @@ printf 'not a persona conf\n' > ~/.config/git-persona/profiles/mine.conf
 gp uninstall --yes </dev/null >/dev/null 2>&1
 if [ -f ~/.config/git-persona/profiles/mine.conf ]; then PASS=$((PASS+1)); echo "  PASS: Z2 foreign conf kept"; else FAIL=$((FAIL+1)); FAILED_TESTS+=("Z2 foreign conf deleted"); echo "  FAIL: Z2 mine.conf deleted"; fi
 
+echo "== B1a: use writes the REQUESTED profile when the repo has its own ssh"
+new
+gp create p P p@p.x ~/p >/dev/null 2>&1
+gp create q Q q@q.x ~/q --no-ssh-key >/dev/null 2>&1
+mkdir -p r; git init -q r
+( cd r && git config core.sshCommand "ssh -i mine" && gp use p >/dev/null 2>&1 )
+ok "B1a repo name is P" "P" "$(cd r && git config --local user.name 2>/dev/null)"
+ok "B1a repo email is p" "p@p.x" "$(cd r && git config --local user.email 2>/dev/null)"
+case "$(cd r && git config --local core.sshCommand 2>/dev/null)" in
+    *id_ed25519_git_p*) PASS=$((PASS+1)); echo "  PASS: B1a ssh is p's key" ;;
+    *) FAIL=$((FAIL+1)); FAILED_TESTS+=("B1a ssh wrong"); echo "  FAIL: B1a ssh=[$(cd r && git config --local core.sshCommand 2>/dev/null)]" ;;
+esac
+
+echo "== B1b: switching a legacy pin writes the new profile"
+new
+gp create p P p@p.x ~/p >/dev/null 2>&1
+gp create w W w@w.x ~/w >/dev/null 2>&1
+mkdir -p r; git init -q r
+# simulate a 1.5.0-era pin: values present, no persona.* record
+KF=$(ls ~/.ssh/id_ed25519_git_p)
+( cd r && git config user.name P && git config user.email p@p.x && git config core.sshCommand "ssh -i $KF -o IdentitiesOnly=yes" )
+( cd r && gp use w >/dev/null 2>&1 )
+ok "B1b repo name is W" "W" "$(cd r && git config --local user.name 2>/dev/null)"
+ok "B1b repo email is w" "w@w.x" "$(cd r && git config --local user.email 2>/dev/null)"
+case "$(cd r && git config --local core.sshCommand 2>/dev/null)" in
+    *id_ed25519_git_w*) PASS=$((PASS+1)); echo "  PASS: B1b ssh is w's key" ;;
+    *) FAIL=$((FAIL+1)); FAILED_TESTS+=("B1b ssh wrong"); echo "  FAIL: B1b ssh=[$(cd r && git config --local core.sshCommand 2>/dev/null)]" ;;
+esac
+
+echo "== B1c: keyless use over the user's own ssh prints exactly one note"
+new
+gp create q Q q@q.x ~/q --no-ssh-key >/dev/null 2>&1
+mkdir -p r; git init -q r
+out=$(cd r && git config core.sshCommand "ssh -i mine" && gp use q 2>&1)
+n=$(printf '%s\n' "$out" | grep -c 'sshCommand')
+ok "B1c one note about the ssh value" "1" "$n"
+
+echo "== B1d: switching from our own keyed pin to keyless does not call it yours"
+new
+gp create p P p@p.x ~/p >/dev/null 2>&1
+gp create q Q q@q.x ~/q --no-ssh-key >/dev/null 2>&1
+mkdir -p r; git init -q r
+out=$(cd r && gp use p >/dev/null 2>&1 && gp use q 2>&1)
+if printf '%s\n' "$out" | grep -q 'if it was your own'; then FAIL=$((FAIL+1)); FAILED_TESTS+=("B1d ours called yours"); echo "  FAIL: B1d [$(printf '%s\n' "$out" | grep sshCommand)]"; else PASS=$((PASS+1)); echo "  PASS: B1d no false ownership note"; fi
+
 echo ""
 echo "============================================"
 echo "Results: $PASS passed, $FAIL failed"
