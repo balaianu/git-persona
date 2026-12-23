@@ -15,6 +15,9 @@ FAILED_TESTS=()
 
 REAL_HOME="$HOME"
 BASE="$(mktemp -d)"
+# canonical: macOS temp lives under /var, a symlink to /private/var, and the
+# dual-form coverage would correctly write two rules where the tests expect one
+BASE="$(cd "$BASE" && pwd -P)"
 # dead-man's switch: a runaway HOME must never BE the real one — mktemp
 # always makes a fresh folder, so equality is the whole risk; a TMPDIR inside
 # the real home is legitimate

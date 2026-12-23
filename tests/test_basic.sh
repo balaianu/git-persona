@@ -18,6 +18,8 @@ FAILED_TESTS=()
 # Temp test environment
 REAL_HOME="$HOME"
 TEST_HOME=$(mktemp -d)
+# canonical: macOS temp lives under /var, a symlink to /private/var — see test_prod
+TEST_HOME=$(cd "$TEST_HOME" && pwd -P)
 # dead-man's switch: the test HOME must never BE the real one — mktemp
 # always makes a fresh folder, so equality is the whole risk; a TMPDIR inside
 # the real home is legitimate
