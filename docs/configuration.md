@@ -128,6 +128,12 @@ One command removes every folder rule from `~/.gitconfig`, the seeded sections i
 
 Beyond bash itself it needs only the standard unix userland — sed, sort, tr, grep — which every Linux (including Alpine) and macOS already has. Works on any Linux and macOS.
 
+## Repo-local pin records
+
+`git persona use` records what it pins in the repo's own `.git/config` under the `persona` section: `persona.profile`, `persona.pinned-name`, `persona.pinned-email` and `persona.pinned-sshcommand`. `git persona unuse` uses the record to tell a pin from your own edits — values you changed after pinning are named and kept — and to clean repos whose profile has since been deleted. The keys are inert metadata as far as git is concerned; `unuse` removes the section when it unpins. When `use` is about to replace a local value that is not a persona pin, it prints the old value first, because the replacement cannot be undone.
+
+`git persona uninstall` removes the folder rules, the seeded sections and the profiles it can prove are its own. It keeps every backup of your `~/.gitconfig` in `~/.config/git-persona` and prints where they are — the newest is the way back if a removal went wrong — and it keeps, and names, any file it cannot prove it wrote, along with every SSH key.
+
 ## Commit signing
 
 git-persona does not manage commit signing. A global `user.signingkey` stays active in every profile, which links the identities the tool keeps apart: a work commit signed with the personal key names its owner either way.

@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Symlinked base folders are covered on both the link path and the real path automatically.
 - Per-command `--help`, strict argument checking for no-argument commands, a warning for implausible emails, refusal of `<`/`>` in names and emails (git strips them, so such identities could never verify), a git 2.13 version floor, and a clear error when ssh-keygen is missing.
 - SECURITY.md with private reporting instructions; shellcheck runs in CI.
+- `use` records its pin in the repo's own config (`persona.*` keys), so `unuse` can tell a pin from a later edit and can clean repos whose profile was deleted; `use` prints a line with the old value when it replaces a local value that is not a pin. `uninstall` keeps every gitconfig backup and every file it cannot prove it wrote, and names them.
 
 ### Changed
 - `current` now judges what git actually resolves in the repo — `git var` author and committer, environment variables, repo config and includes — and no longer trusts an SSH command match alone. It exits nonzero on divergence: 1 when a profile applies but the resolved identity or SSH command differs, 2 when no profile applies. It used to exit 0 in every case; scripts and hooks can now rely on it.

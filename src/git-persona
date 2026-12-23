@@ -1895,6 +1895,28 @@ cmd_use() {
     load_profile "$id" || die "Error: profile '$id' could not be read."
     require_complete_profile "$id"
 
+    # replacing the user's own local values is irreversible — the pin record
+    # covers only what the pin wrote — so say what was there, once, in
+    # writing, for anything that is not already a persona pin
+    local oldv
+    for oldv in user.name user.email core.sshCommand; do
+        local cur
+        cur="$(git config --local --get "$oldv" 2>/dev/null || true)"
+        [ -n "$cur" ] || continue
+        local ispin=0
+        case "$oldv" in
+            user.name)  [ "$cur" = "$(git config --local persona.pinned-name 2>/dev/null)" ] && ispin=1 ;;
+            user.email) [ "$cur" = "$(git config --local persona.pinned-email 2>/dev/null)" ] && ispin=1 ;;
+            core.sshCommand)
+                [ "$cur" = "$(git config --local persona.pinned-sshcommand 2>/dev/null)" ] && ispin=1
+                [ "$ispin" = 0 ] && ssh_value_is_pin "$cur" && ispin=1
+                ;;
+        esac
+        if [ "$ispin" = 0 ]; then
+            echo "Note: replacing local $oldv = $cur — it is not a persona pin, and use cannot restore it. Write it down if it matters."
+        fi
+    done
+
     git config user.name "$P_name"
     git config user.email "$P_email"
     local pinned_ssh=""
@@ -2882,7 +2904,9 @@ cmd_uninstall() {
         echo "  LEAVE $nforeign file(s) that are not provably git-persona's:"
         printf '%s' "$foreign" | while IFS= read -r f; do [ -n "$f" ] && echo "    $f"; done
     fi
-    echo "  KEEP $nbackups backup(s) of your gitconfig in ${PROFILES_DIR%/*} — the newest is the way back if this went wrong"
+    if [ "$nbackups" -gt 0 ]; then
+        echo "  KEEP $nbackups backup(s) of your gitconfig in ${PROFILES_DIR%/*} — the newest is the way back if this went wrong"
+    fi
     echo "  KEEP every SSH key in ${SSH_DIR} — removing them is your call, deliberately:"
     echo "    ls ${SSH_DIR}/id_ed25519_git_*"
     echo "It does not remove the git-persona script itself — delete the binary afterwards."
@@ -2900,7 +2924,7 @@ cmd_uninstall() {
 
     # rules out first, keyed on what the scan parsed — never on conf state,
     # never through word-splitting or a second parser
-    local target seen_targets="" base_phys
+    local target seen_targets=""
     for ((pi = 0; pi < SC_NPIF; pi++)); do
         target="${SC_PIF_PATH[$pi]}"
         case "|$seen_targets" in
