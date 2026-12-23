@@ -18,11 +18,11 @@ FAILED_TESTS=()
 # Temp test environment
 REAL_HOME="$HOME"
 TEST_HOME=$(mktemp -d)
-# dead-man's switch: the test HOME must never resolve to the real one — compared
-# against the live value, not a path prefix, because macOS puts temp folders
-# under /var/folders and TMPDIR can point anywhere
+# dead-man's switch: the test HOME must never BE the real one — mktemp
+# always makes a fresh folder, so equality is the whole risk; a TMPDIR inside
+# the real home is legitimate
 case "$TEST_HOME" in
-    ""|"$REAL_HOME"|"$REAL_HOME"/*) echo "dead-man's switch: bad TEST_HOME: $TEST_HOME"; exit 9 ;;
+    ""|"$REAL_HOME") echo "dead-man's switch: bad TEST_HOME: $TEST_HOME"; exit 9 ;;
 esac
 TEST_WORKDIR="$TEST_HOME/work"
 TEST_PERSONALDIR="$TEST_HOME/personal"

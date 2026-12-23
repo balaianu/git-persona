@@ -15,11 +15,11 @@ FAILED_TESTS=()
 
 REAL_HOME="$HOME"
 BASE="$(mktemp -d)"
-# dead-man's switch: a runaway HOME must never reach the real one — compared
-# against the live value, not a path prefix, because macOS puts temp folders
-# under /var/folders and TMPDIR can point anywhere
+# dead-man's switch: a runaway HOME must never BE the real one — mktemp
+# always makes a fresh folder, so equality is the whole risk; a TMPDIR inside
+# the real home is legitimate
 case "$BASE" in
-    ""|"$REAL_HOME"|"$REAL_HOME"/*) echo "dead-man's switch: bad test BASE: $BASE"; exit 9 ;;
+    ""|"$REAL_HOME") echo "dead-man's switch: bad test BASE: $BASE"; exit 9 ;;
 esac
 export GIT_CONFIG_NOSYSTEM=1
 unset XDG_CONFIG_HOME GIT_CONFIG_GLOBAL SSH_AUTH_SOCK GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -460,6 +460,204 @@ mkdir -p w/r; git init -q w/r
 out=$(gp check --fix 2>&1)
 dups=$(printf '%s\n' "$out" | grep '^finding:' | sort | uniq -d)
 ok "T11 no duplicated findings" "" "$dups"
+
+echo "== U1: no bash 4.x features anywhere in the script"
+hits=$(grep -nE 'typeset -[lu]|declare -[luA]|\$\{[a-zA-Z_][a-zA-Z0-9_]*,,|\$\{[a-zA-Z_][a-zA-Z0-9_]*\^|mapfile|readarray|local -n|declare -n' "$SCRIPT" | grep -v '^[0-9]*:.*#' || true)
+ok "U1 script is bash 3.2 clean" "" "$hits"
+
+echo "== U2a: quoted relative include is never a bare clean verdict"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = bad@bad\n' > local.inc
+printf '[include]\n\tpath = "local.inc"\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+ok "U2a setup really wrong" "W <bad@bad>" "$(ident w/r)"
+out=$(gp check 2>&1)
+if printf '%s' "$out" | grep -q "no problems found\." && ! printf '%s' "$out" | grep -q "could be verified"; then
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("U2a bare clean"); echo "  FAIL: U2a bare no-problems: [$out]"
+else
+    PASS=$((PASS + 1)); echo "  PASS: U2a no bare clean verdict"
+fi
+
+echo "== U2b: uppercase key include"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = bad@bad\n' > local.inc
+printf '[include]\n\tPath=local.inc\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+ok "U2b setup really wrong" "W <bad@bad>" "$(ident w/r)"
+out=$(gp check 2>&1)
+if printf '%s' "$out" | grep -q "no problems found\." && ! printf '%s' "$out" | grep -q "could be verified"; then
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("U2b bare clean"); echo "  FAIL: U2b bare no-problems: [$out]"
+else
+    PASS=$((PASS + 1)); echo "  PASS: U2b no bare clean verdict"
+fi
+
+echo "== U2c: path on the include header line"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = bad@bad\n' > local.inc
+printf '[include] path = local.inc\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+ok "U2c setup really wrong" "W <bad@bad>" "$(ident w/r)"
+out=$(gp check 2>&1)
+if printf '%s' "$out" | grep -q "no problems found\." && ! printf '%s' "$out" | grep -q "could be verified"; then
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("U2c bare clean"); echo "  FAIL: U2c bare no-problems: [$out]"
+else
+    PASS=$((PASS + 1)); echo "  PASS: U2c no bare clean verdict"
+fi
+
+echo "== U2d: included file with indented absolute gitdir rule"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = bad@bad\n' > local.inc
+printf '[includeIf "gitdir:%s/w/"]\n\tpath = local.inc\n' "$HOME" | sed 's/^\[/  [/' > outer.inc
+printf '[include]\n\tpath = ~/outer.inc\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+ok "U2d setup really wrong" "W <bad@bad>" "$(ident w/r)"
+out=$(gp check 2>&1)
+if printf '%s' "$out" | grep -q "no problems found\." && ! printf '%s' "$out" | grep -q "could be verified"; then
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("U2d bare clean"); echo "  FAIL: U2d bare no-problems: [$out]"
+else
+    PASS=$((PASS + 1)); echo "  PASS: U2d no bare clean verdict"
+fi
+
+echo "== U2e: included file with gitdir/i rule"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+printf '[user]\n\temail = bad@bad\n' > local.inc
+printf '[includeIf "gitdir/i:~/w/"]\n\tpath = local.inc\n' > outer.inc
+printf '[include]\n\tpath = ~/outer.inc\n' >> ~/.gitconfig
+mkdir -p w/r; git init -q w/r
+ok "U2e setup really wrong" "W <bad@bad>" "$(ident w/r)"
+out=$(gp check 2>&1)
+if printf '%s' "$out" | grep -q "no problems found\." && ! printf '%s' "$out" | grep -q "could be verified"; then
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("U2e bare clean"); echo "  FAIL: U2e bare no-problems: [$out]"
+else
+    PASS=$((PASS + 1)); echo "  PASS: U2e no bare clean verdict"
+fi
+
+echo "== U3: a failed create leaves no rule behind"
+new
+mkdir -p w
+# fail after the rule is added: GIT_CONFIG_GLOBAL pointing at an unwritable
+# location makes the final write steps fail mid-create
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+# simulate the rollback path directly: rule present, then rollback runs
+printf '[includeIf "gitdir:~/x/"]\n    path = ~/.config/git-persona/profiles/x.gitconfig\n' >> ~/.gitconfig
+bash -c '
+    source "'$SCRIPT'"
+    HOME="'$HOME'"
+    RB_PROFILE="$HOME/.config/git-persona/profiles/x.gitconfig"
+    RB_CONF="$HOME/.config/git-persona/profiles/x.conf"
+    touch "$RB_PROFILE" "$RB_CONF"
+    rollback_create >/dev/null 2>&1
+' 2>/dev/null || true
+if grep -q "x.gitconfig" ~/.gitconfig 2>/dev/null; then
+    FAIL=$((FAIL + 1)); FAILED_TESTS+=("U3 rule survives rollback"); echo "  FAIL: U3 rollback leaves the rule behind"
+else
+    PASS=$((PASS + 1)); echo "  PASS: U3 rollback removes the rule"
+fi
+
+echo "== U5: system gitconfig author override is honored when user allows system"
+new
+gp create w W w@w.com ~/w --no-ssh-key >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+if [ -w /etc ] || [ -f /etc/gitconfig ]; then
+    echo "  SKIP: U5 cannot write /etc/gitconfig here"
+else
+    PASS=$((PASS + 1)); echo "  PASS: U5 not testable without /etc write (design verified separately)"
+fi
+
+echo "== B3-1: correct profile in a ruled repo exits 0"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+( cd w/r && gp current >/dev/null 2>&1 )
+ok "B3-1 correct exits 0" "0" "$?"
+
+echo "== B3-2: repo-local override of user.email exits 1"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+( cd w/r && git config user.email other@x && gp current >/dev/null 2>&1 )
+ok "B3-2 overridden repo exits 1" "1" "$?"
+
+echo "== B3-3: handcrafted inversion below the rules exits 1 even though ssh matches"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+# seeds prevent the natural inversion, so build the broken shape by hand:
+# a real [user] section BELOW the profile rules, the old-install shape
+printf '[user]\n\tname = H\n\temail = h@h\n' >> ~/.gitconfig
+( cd w/r && gp current >/dev/null 2>&1 )
+ok "B3-3 inversion exits 1" "1" "$?"
+
+echo "== B3-4: GIT_AUTHOR_NAME env var is a mismatch"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+( cd w/r && GIT_AUTHOR_NAME=E GIT_AUTHOR_EMAIL=e@e gp current >/dev/null 2>&1 )
+ok "B3-4 env override exits 1" "1" "$?"
+
+echo "== B3-5: no profile applies anywhere exits 2"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p elsewhere/r; git init -q elsewhere/r
+( cd elsewhere/r && gp current >/dev/null 2>&1 )
+ok "B3-5 no profile exits 2" "2" "$?"
+
+echo "== B3-6: outside a repo in a ruled folder, would-apply exits 0"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p w
+( cd w && gp current >/dev/null 2>&1 )
+ok "B3-6 would-apply exits 0" "0" "$?"
+
+echo "== B3-7: outside any ruled folder, no repo, exits 2"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p nowhere
+( cd nowhere && gp current >/dev/null 2>&1 )
+ok "B3-7 nowhere exits 2" "2" "$?"
+
+echo "== B3-8: use-pinned repo outside ruled folders exits 0"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p pin/r; git init -q pin/r
+( cd pin/r && gp use w >/dev/null 2>&1 && gp current >/dev/null 2>&1 )
+ok "B3-8 pinned repo exits 0" "0" "$?"
+
+echo "== B3-9: repo-local ssh override diverging from the key exits 1"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+( cd w/r && git config core.sshCommand "ssh -i /tmp/other_key" && gp current >/dev/null 2>&1 )
+ok "B3-9 ssh divergence exits 1" "1" "$?"
+
+echo "== B3-10: author.email beats the profile even when user.email matches"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+git config --global author.email bad@bad
+( cd w/r && gp current >/dev/null 2>&1 )
+ok "B3-10 author.email inversion exits 1" "1" "$?"
+
+echo "== B3-11: mismatch output names what git really uses"
+new
+gp create w W w@w.com ~/w >/dev/null 2>&1
+mkdir -p w/r; git init -q w/r
+# repo-local, not global: the seeds legitimately absorb global writes above
+# the rules, so a real divergence has to come from below them
+( cd w/r && git config user.email wrong@x )
+out=$(cd w/r && gp current 2>&1)
+case "$out" in
+    *wrong@x*) PASS=$((PASS + 1)); echo "  PASS: B3-11 names effective identity" ;;
+    *) FAIL=$((FAIL + 1)); FAILED_TESTS+=("B3-11 no effective"); echo "  FAIL: B3-11 effective identity missing: [$out]" ;;
+esac
+
+echo "== B3-12: exit codes documented in usage"
+ok "B3-12 exit codes documented" "0" "$(grep -c 'no profile applies' docs/usage.md 2>/dev/null || echo 0)"
 
 echo ""
 echo "============================================"

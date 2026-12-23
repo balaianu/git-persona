@@ -460,20 +460,20 @@ DP_MEMO_K=()
 DP_MEMO_V=()
 DP_MEMO_N=0
 
+# Result in DP_RESULT, not stdout: in "$(...)" the memo writes die with the
+# subshell and the cache never hits, which is exactly where the time went.
 dir_physical_memo() {
     local d="$1" mi
     for ((mi = 0; mi < DP_MEMO_N; mi++)); do
         if [ "${DP_MEMO_K[$mi]}" = "$d" ]; then
-            printf '%s' "${DP_MEMO_V[$mi]}"
+            DP_RESULT="${DP_MEMO_V[$mi]}"
             return
         fi
     done
-    local phys
-    phys="$(dir_physical "$d")"
+    DP_RESULT="$(dir_physical "$d")"
     DP_MEMO_K[$DP_MEMO_N]="$d"
-    DP_MEMO_V[$DP_MEMO_N]="$phys"
+    DP_MEMO_V[$DP_MEMO_N]="$DP_RESULT"
     DP_MEMO_N=$((DP_MEMO_N + 1))
-    printf '%s' "$phys"
 }
 
 dir_within() {
@@ -484,9 +484,13 @@ dir_within() {
 }
 
 lowercase() {
-    # typeset -l coerces on assignment — bash 3.2 has no ${var,,}
-    typeset -l lcval="$1"
-    printf '%s' "$lcval"
+    # tr is an exec, so only pay it when there is anything to fold; most
+    # config text is already lowercase. typeset -l would be shell-native but
+    # it is a bash 4 feature, and bash 3.2 is the macOS contract.
+    case "$1" in
+        *[A-Z]*) printf '%s' "$1" | tr '[:upper:]' '[:lower:]' ;;
+        *) printf '%s' "$1" ;;
+    esac
 }
 
 # Parse a "path" line the way git reads it: any spacing around "=", any key
@@ -1264,20 +1268,25 @@ ordering_violation_exists() {
 keyless_nested() {
     local dir="$1" exclude_file="$2"
     local conf phys kd
-    phys="$(dir_physical_memo "$dir")"
+    dir_physical_memo "$dir"
+    phys="$DP_RESULT"
+    local kd_phys
     for conf in "${PROFILES_DIR}"/*.conf; do
         [ -f "$conf" ] || continue
         load_conf_valid_cached "$conf" || continue
         [ "${PROFILES_DIR}/${P_id}.gitconfig" = "$exclude_file" ] && continue
         [ -n "$P_key_file" ] || continue
+        persona_dirs_for "${PROFILES_DIR}/${P_id}.gitconfig"
         while IFS= read -r kd; do
             [ -n "$kd" ] || continue
-            if dir_within "$phys" "$(dir_physical_memo "$kd")" || dir_within "$dir" "$kd"; then
+            dir_physical_memo "$kd"
+            kd_phys="$DP_RESULT"
+            if dir_within "$phys" "$kd_phys" || dir_within "$dir" "$kd"; then
                 return 0
             fi
         done <<KEYLESS_EOF
 $P_base_dir
-$(persona_dirs_for "${PROFILES_DIR}/${P_id}.gitconfig")
+$PDF_OUT
 KEYLESS_EOF
     done
     return 1
@@ -1287,12 +1296,13 @@ KEYLESS_EOF
 keyless_profile_nested() {
     local profile_file="$1" base_dir="$2"
     local fd
+    persona_dirs_for "$profile_file"
     while IFS= read -r fd; do
         [ -n "$fd" ] || continue
         keyless_nested "$fd" "$profile_file" && return 0
     done <<KEYLESS2_EOF
 $base_dir
-$(persona_dirs_for "$profile_file")
+$PDF_OUT
 KEYLESS2_EOF
     return 1
 }
@@ -1377,20 +1387,29 @@ rules_cache_build() {
 }
 
 # All persona-rule folders whose include target is $1, one per line.
+# Result newline-joined in PDF_OUT for the same reason — the heredoc
+# consumers interpolate the variable directly and no subshell ever runs.
 persona_dirs_for() {
     local want="$1" ri
     [ "$RUC_VALID" = 1 ] || rules_cache_build
+    PDF_OUT=""
     for ((ri = 0; ri < RUC_N; ri++)); do
         # if/fi, never && — the function must not return the nonzero of a
         # mismatch, or an armed ERR trap reads a normal miss as a failure
         if [ "${RUC_PATH[$ri]}" = "$want" ]; then
-            printf '%s\n' "${RUC_DIR[$ri]}"
+            PDF_OUT="${PDF_OUT}${RUC_DIR[$ri]}
+"
         fi
     done
 }
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 rollback_create() {
+    # the rule may already have been written — a rollback that removes only
+    # the files leaves a dangling includeIf pointing at nothing
+    if [ -n "$RB_PROFILE" ] && [ -f "$GITCONFIG" ]; then
+        remove_include_if "$RB_PROFILE" 2>/dev/null || true
+    fi
     [ -z "$RB_PROFILE" ] || rm -f "$RB_PROFILE"
     [ -z "$RB_CONF" ] || rm -f "$RB_CONF"
     err "Profile creation failed; partial profile files were removed."
@@ -1819,56 +1838,153 @@ PROBE_SCRATCH=""
 PROBE_COPY=""
 PROBE_PARTIAL=""
 
-# Rewrite one include path line for the mirror: a relative path resolves
-# next to the file that carries it, so it is made absolute against the
-# source file's real directory. Absolute and tilde paths already resolve
-# against the real filesystem in the probe, since HOME is unchanged.
-probe_rewrite_path_line() {
-    local line="$1" sourcedir="$2"
-    local trimmed val
-    trimmed="${line#"${line%%[![:space:]]*}"}"
-    case "$trimmed" in
-        path=*|path\ *) ;;
-        *) printf '%s\n' "$line"; return ;;
-    esac
-    val="${trimmed#path}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val#=}"
-    val="${val#"${val%%[![:space:]]*}"}"
+# The mirror is recursive: an included file can carry its own gitdir
+# conditions, which only translate correctly in a copy, so every include
+# target is mirrored into the scratch and paths repointed at the copies.
+# Depth-limited against include cycles, exactly as git itself limits them.
+# Anything that does not fully translate sets PROBE_PARTIAL — a form the
+# mirror does not understand must never be able to produce the bare claim.
+PROBE_INCN=0
+
+# Resolve an include path the way git does: ~/ expands, relative resolves
+# beside the including file. Prints nothing; result in PINC_TARGET.
+# Returns 1 for forms outside what the mirror can reproduce.
+probe_resolve_include() {
+    local val="$1" srcdir="$2"
     case "$val" in
-        \'*|\"*) printf '%s\n' "$line"; return ;;
+        ~/*) PINC_TARGET="${HOME}/${val#~/}"; return 0 ;;
+        ~) PINC_TARGET="$HOME"; return 0 ;;
+        ~*) return 1 ;;  # ~user expansion needs the passwd database; be honest instead
+        /*) PINC_TARGET="$val"; return 0 ;;
+        *) PINC_TARGET="${srcdir}/${val}"; return 0 ;;
     esac
-    case "$val" in
-        /*|~*) printf '%s\n' "$line" ;;
-        *)
-            # strip inline comment before judging, keep the line simple:
-            # quoted or commented exotic values copy verbatim instead
-            case "$val" in
-                *\ *|*\#*|*\;*)
-                    PROBE_PARTIAL="relative include path with spaces or a comment"
-                    printf '%s\n' "$line"
-                    return
+}
+
+# Copy srcfile into outfile with every include structure translated for the
+# mirror: gitdir conditions prefix-translated, include paths repointed at
+# recursively mirrored copies.
+probe_mirror_file() {
+    local srcfile="$1" outfile="$2" depth="$3"
+    local line sourcedir in_incsec=0 cond keyrest
+    sourcedir="$(dirname "$srcfile")"
+    PROBE_INCN=$((PROBE_INCN + 1))
+    while IFS= read -r line || [ -n "$line" ]; do
+        if is_section_start "$line"; then
+            in_incsec=0
+            if is_includeif_header "$line"; then
+                in_incsec=1
+                if includeif_condition "$line"; then
+                    case "$INCLUDEIF_COND" in
+                        gitdir:*|gitdir/i:*)
+                            if parse_gitdir_condition "$INCLUDEIF_COND"; then
+                                case "$INCLUDEIF_COND" in
+                                    gitdir:/*|gitdir/i:/*|gitdir:~*|gitdir/i:~*)
+                                        if [ "$GD_ICASE" = 1 ]; then
+                                            printf '[includeIf "gitdir/i:%s%s"]\n' "$PROBE_SCRATCH" "$GD_DIR" >> "$outfile"
+                                        else
+                                            printf '[includeIf "gitdir:%s%s"]\n' "$PROBE_SCRATCH" "$GD_DIR" >> "$outfile"
+                                        fi
+                                        ;;
+                                    gitdir:./*|gitdir:../*|gitdir/i:./*|gitdir/i:../*)
+                                        PROBE_PARTIAL="./-relative includeIf condition"
+                                        printf '%s\n' "$line" >> "$outfile"
+                                        ;;
+                                    *)
+                                        printf '%s\n' "$line" >> "$outfile"
+                                        ;;
+                                esac
+                            else
+                                PROBE_PARTIAL="includeIf header too exotic to parse"
+                                printf '%s\n' "$line" >> "$outfile"
+                            fi
+                            ;;
+                        *)
+                            PROBE_PARTIAL="non-gitdir includeIf condition"
+                            printf '%s\n' "$line" >> "$outfile"
+                            ;;
+                    esac
+                else
+                    PROBE_PARTIAL="includeIf header too exotic to parse"
+                    printf '%s\n' "$line" >> "$outfile"
+                fi
+                # keys on the header line itself are legal git syntax the
+                # mirror does not reproduce
+                keyrest="${line#*]}"
+                case "$keyrest" in
+                    *=*) PROBE_PARTIAL="key on an includeIf header line" ;;
+                esac
+                continue
+            fi
+            case "$(section_name "$line")" in
+                include)
+                    in_incsec=1
+                    printf '%s\n' "$line" >> "$outfile"
+                    # the path key may ride on the header line itself
+                    keyrest="${line#*]}"
+                    case "$keyrest" in
+                        *=*)
+                            keyrest="${keyrest#"${keyrest%%[![:space:]]*}"}"
+                            if parse_path_line "$keyrest"; then
+                                probe_emit_include_path "$keyrest" "$sourcedir" "$depth" "$outfile"
+                            else
+                                PROBE_PARTIAL="unparseable key on an include header line"
+                            fi
+                            ;;
+                    esac
+                    continue
                     ;;
             esac
-            printf '\tpath = %s/%s\n' "$sourcedir" "$val"
-            ;;
-    esac
+            printf '%s\n' "$line" >> "$outfile"
+            continue
+        fi
+        if [ "$in_incsec" = 1 ] && parse_path_line "$line"; then
+            probe_emit_include_path "$line" "$sourcedir" "$depth" "$outfile"
+        else
+            printf '%s\n' "$line" >> "$outfile"
+        fi
+    done < "$srcfile"
+}
+
+# Emit one include path line into the mirror, repointed at a recursively
+# mirrored copy of the target. Missing targets copy verbatim — git skips
+# them silently either way, so they cost nothing.
+probe_emit_include_path() {
+    local line="$1" sourcedir="$2" depth="$3" outfile="$4"
+    if ! probe_resolve_include "$PATH_VALUE" "$sourcedir"; then
+        PROBE_PARTIAL="include path form the mirror cannot reproduce"
+        printf '%s\n' "$line" >> "$outfile"
+        return
+    fi
+    local target="$PINC_TARGET" copyname
+    if [ -f "$target" ]; then
+        if [ "$depth" -ge 8 ]; then
+            PROBE_PARTIAL="include nesting deeper than the mirror limit"
+            printf '%s\n' "$line" >> "$outfile"
+            return
+        fi
+        copyname="${PROBE_SCRATCH}/inc.${PROBE_INCN}"
+        : > "$copyname"
+        probe_mirror_file "$target" "$copyname" "$((depth + 1))"
+        printf '\tpath = %s\n' "$(format_path_value "$copyname")" >> "$outfile"
+    else
+        printf '%s\n' "$line" >> "$outfile"
+    fi
 }
 
 build_probe_config() {
     PROBE_SCRATCH=""
     PROBE_COPY=""
     PROBE_PARTIAL=""
+    PROBE_INCN=0
     PROBE_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/git-persona-probe.XXXXXX")" || return 1
     PROBE_COPY="${PROBE_SCRATCH}/config"
-    local line cond parts sourcedir curhdr
     : > "$PROBE_COPY" || return 1
 
     # Mirror git's own source semantics: with GIT_CONFIG_GLOBAL set, git reads
     # that file alone — neither the XDG file nor ~/.gitconfig. Otherwise the
     # XDG file (honoring XDG_CONFIG_HOME) and then ~/.gitconfig. The system
-    # file is never mirrored: the probe runs with GIT_CONFIG_NOSYSTEM=1 anyway,
-    # so system content cannot contaminate the verdict either way.
+    # file needs no mirroring: the probe passes the user's GIT_CONFIG_NOSYSTEM
+    # through, so git reads it by itself exactly as it does for real commits.
     local -a sources=()
     if [ -n "${GIT_CONFIG_GLOBAL+x}" ]; then
         sources+=("$GITCONFIG")
@@ -1876,106 +1992,12 @@ build_probe_config() {
         sources+=("${XDG_CONFIG_HOME:-${HOME}/.config}/git/config" "$GITCONFIG")
     fi
 
-    local source in_incsec=0
+    local source
     for source in "${sources[@]}"; do
         [ -f "$source" ] || continue
         [ -r "$source" ] || continue
-        sourcedir="$(dirname "$source")"
-        while IFS= read -r line || [ -n "$line" ]; do
-            if is_section_start "$line"; then
-                curhdr="$line"
-                in_incsec=0
-                case "$(section_name "$line")" in
-                    include) in_incsec=1 ;;
-                esac
-                if is_includeif_header "$line"; then
-                    in_incsec=1
-                    if includeif_condition "$line"; then
-                        case "$INCLUDEIF_COND" in
-                            gitdir:*|gitdir/i:*)
-                                if parse_gitdir_condition "$INCLUDEIF_COND"; then
-                                    case "$INCLUDEIF_COND" in
-                                        gitdir:/*|gitdir/i:/*|gitdir:~*|gitdir/i:~*)
-                                            # absolute: one constant prefix translation —
-                                            # the scratch root is prepended, so nesting
-                                            # depth and containment survive
-                                            if [ "$GD_ICASE" = 1 ]; then
-                                                printf '[includeIf "gitdir/i:%s%s"]\n' "$PROBE_SCRATCH" "$GD_DIR" >> "$PROBE_COPY"
-                                            else
-                                                printf '[includeIf "gitdir:%s%s"]\n' "$PROBE_SCRATCH" "$GD_DIR" >> "$PROBE_COPY"
-                                            fi
-                                            ;;
-                                        gitdir:./*|gitdir:../*|gitdir/i:./*|gitdir/i:../*)
-                                            # resolves against the including file's real
-                                            # location, which the mirror cannot reproduce
-                                            PROBE_PARTIAL="./-relative includeIf condition"
-                                            printf '%s\n' "$line" >> "$PROBE_COPY"
-                                            ;;
-                                        *)
-                                            # slashless pattern: git matches it at any
-                                            # depth, so it already matches the mirrored
-                                            # path — translating it would break it
-                                            printf '%s\n' "$line" >> "$PROBE_COPY"
-                                            ;;
-                                    esac
-                                    continue
-                                fi
-                                PROBE_PARTIAL="includeIf header too exotic to parse"
-                                printf '%s\n' "$line" >> "$PROBE_COPY"
-                                continue
-                                ;;
-                            *)
-                                # onbranch/hasconfig conditions cannot be reproduced
-                                # faithfully in a scratch repo
-                                PROBE_PARTIAL="non-gitdir includeIf condition"
-                                printf '%s\n' "$line" >> "$PROBE_COPY"
-                                continue
-                                ;;
-                        esac
-                    fi
-                    PROBE_PARTIAL="includeIf header too exotic to parse"
-                    printf '%s\n' "$line" >> "$PROBE_COPY"
-                    continue
-                fi
-                printf '%s\n' "$line" >> "$PROBE_COPY"
-                continue
-            fi
-            if [ "$in_incsec" = 1 ]; then
-                probe_rewrite_path_line "$line" "$sourcedir" >> "$PROBE_COPY"
-            else
-                printf '%s\n' "$line" >> "$PROBE_COPY"
-            fi
-        done < "$source"
+        probe_mirror_file "$source" "$PROBE_COPY" 0
     done
-    probe_note_included_conditions
-}
-
-# An included file's own absolute gitdir conditions are followed by git at
-# probe time against real paths, never mirrored positions — detect them so
-# the verdict can be honest about the gap.
-probe_note_included_conditions() {
-    local target line
-    [ -f "$PROBE_COPY" ] || return 0
-    while IFS= read -r line; do
-        case "$line" in
-            *path\ =\ *|*path=*)
-                local val="${line#*path}"
-                val="${val#=}"
-                val="${val#"${val%%[![:space:]]*}"}"
-                val="${val%\#*}"
-                case "$val" in
-                    ~/*) target="${HOME}/${val#~/}" ;;
-                    ~) target="$HOME" ;;
-                    /*) target="$val" ;;
-                    *) continue ;;
-                esac
-                [ -f "$target" ] || continue
-                if grep -q '^\[includeIf "gitdir:\(/\|~\)' "$target" 2>/dev/null; then
-                    PROBE_PARTIAL="absolute gitdir condition inside an included file"
-                fi
-                ;;
-        esac
-    done < "$PROBE_COPY"
 }
 
 # Resolve the identity for a hypothetical fresh repo directly inside the
@@ -2008,7 +2030,7 @@ probe_identity_in() {
             core.sshcommand) ssh="$v" ;;
         esac
     done <<PROBE_KEYS_EOF
-$(GIT_CONFIG_GLOBAL="$PROBE_COPY" GIT_CONFIG_NOSYSTEM=1 git -C "$probe_repo" config --get-regexp '^(user|author|committer)\.(name|email)$|^core\.sshcommand$' 2>/dev/null)
+$(GIT_CONFIG_GLOBAL="$PROBE_COPY" git -C "$probe_repo" config --get-regexp '^(user|author|committer)\.(name|email)$|^core\.sshcommand$' 2>/dev/null)
 PROBE_KEYS_EOF
     printf '%s\n' "${a_name:-$u_name}" "${a_email:-$u_email}" "${c_name:-$u_name}" "${c_email:-$u_email}" "$ssh"
 }
@@ -2086,7 +2108,8 @@ scan_gitconfig_positions() {
             if is_persona_path "$PATH_VALUE"; then
                 SC_PIF_POS[$SC_NPIF]=$pif_start
                 SC_PIF_DIR[$SC_NPIF]="$pif_dir"
-                SC_PIF_PHYS[$SC_NPIF]="$(dir_physical_memo "$pif_dir")"
+                dir_physical_memo "$pif_dir"
+                SC_PIF_PHYS[$SC_NPIF]="$DP_RESULT"
                 SC_PIF_PATH[$SC_NPIF]="$PATH_VALUE"
                 SC_NPIF=$((SC_NPIF + 1))
                 if [ ! -f "$PATH_VALUE" ]; then
@@ -2408,75 +2431,160 @@ cmd_check() {
 }
 
 
+# Strip the timestamp a git-var ident carries: "Name <email> 1700000000 +0000"
+# becomes "Name" in CI_NAME and "email" in CI_EMAIL.
+current_parse_ident() {
+    local ident="$1" bare
+    bare="${ident% [0-9]* [+-][0-9]*}"
+    case "$bare" in
+        *" <"*">"*)
+            CI_NAME="${bare% <*}"
+            CI_EMAIL="${bare#* <}"
+            CI_EMAIL="${CI_EMAIL%>}"
+            ;;
+        *)
+            CI_NAME=""
+            CI_EMAIL=""
+            ;;
+    esac
+}
+
+# Name where a resolved key comes from, for mismatch reports: the environment
+# first, then the file git attributes it to. Prints nothing when unknowable.
+current_source_hint() {
+    local key="$1"
+    case "$key" in
+        author.name)  [ -n "${GIT_AUTHOR_NAME:-}" ]  && { printf 'GIT_AUTHOR_NAME environment variable'; return; } ;;
+        author.email) [ -n "${GIT_AUTHOR_EMAIL:-}" ] && { printf 'GIT_AUTHOR_EMAIL environment variable'; return; } ;;
+        committer.name)  [ -n "${GIT_COMMITTER_NAME:-}" ]  && { printf 'GIT_COMMITTER_NAME environment variable'; return; } ;;
+        committer.email) [ -n "${GIT_COMMITTER_EMAIL:-}" ] && { printf 'GIT_COMMITTER_EMAIL environment variable'; return; } ;;
+    esac
+    local origin
+    origin="$(git config --show-origin --get "$key" 2>/dev/null | head -1)" || return 0
+    case "$origin" in
+        file:*)
+            origin="${origin#file:}"
+            printf '%s' "${origin%%	*}"
+            ;;
+    esac
+}
+
 cmd_current() {
     local current_dir physical_dir
     current_dir="$(pwd)"
     physical_dir="$(pwd -P)"
 
-    local git_name="" git_email="" ssh_cmd="" in_repo=0
-
+    local in_repo=0
     if git rev-parse --git-dir >/dev/null 2>&1; then
         in_repo=1
-        git_name="$(git config user.name 2>/dev/null || true)"
-        git_email="$(git config user.email 2>/dev/null || true)"
-        ssh_cmd="$(git config core.sshCommand 2>/dev/null || true)"
     fi
 
-    local conf
+    # which profile the folder rules select here — deepest match, physical
+    # and logical both, exactly what git resolves
+    local matched_file conf conf_id
+    matched_file="$(match_includefile "$current_dir" "$physical_dir")"
 
-    # Pass 1: strongest signal. The exact SSH command identifies a profile
-    # even when several share the same name+email, and exact comparison keeps
-    # a key path from matching another key it is a prefix of.
-    if [ -n "$ssh_cmd" ]; then
+    local have_rule=0
+    if [ -n "$matched_file" ]; then
         for conf in "${PROFILES_DIR}"/*.conf; do
             [ -f "$conf" ] || continue
             load_conf_valid "$conf" || continue
-            if [ -n "$P_key_file" ] && ssh_command_matches "$ssh_cmd" "$P_key_file"; then
-                print_current "Current profile"
-                return 0
-            fi
-        done
-    fi
-
-    # Pass 2: weaker signal. When multiple profiles share name+email the
-    # first match wins; there is no way to tell them apart.
-    if [ -n "$git_name" ] && [ -n "$git_email" ]; then
-        for conf in "${PROFILES_DIR}"/*.conf; do
-            [ -f "$conf" ] || continue
-            load_conf_valid "$conf" || continue
-            if [ "$P_name" = "$git_name" ] && [ "$P_email" = "$git_email" ]; then
-                print_current "Current profile"
-                return 0
-            fi
-        done
-    fi
-
-    # Pass 3: match the directory against includeIf blocks in ~/.gitconfig.
-    local matched_profile_file conf_id
-    matched_profile_file="$(match_includefile "$current_dir" "$physical_dir")"
-    if [ -n "$matched_profile_file" ]; then
-        for conf in "${PROFILES_DIR}"/*.conf; do
-            [ -f "$conf" ] || continue
-            load_conf_valid "$conf" || continue
-            # Derived from the filename like everywhere else; the conf value
-            # is not trusted.
             conf_id="${conf##*/}"
-            if [ "${PROFILES_DIR}/${conf_id%.conf}.gitconfig" = "$matched_profile_file" ]; then
-                echo "Profile that would apply here: ${conf_id%.conf}"
-                echo "  name:     ${P_name}"
-                echo "  email:    ${P_email}"
-                echo "  base_dir: ${P_base_dir}"
-                if [ "$in_repo" = 0 ]; then
-                    echo "  (no git repo detected in this directory)"
-                else
-                    echo "  (matched by folder rule; this repo's own config does not use it)"
-                fi
-                return 0
+            if [ "${PROFILES_DIR}/${conf_id%.conf}.gitconfig" = "$matched_file" ]; then
+                have_rule=1
+                break
             fi
         done
     fi
+
+    if [ "$in_repo" = 0 ]; then
+        if [ "$have_rule" = 1 ]; then
+            print_current "Profile that would apply here"
+            echo "  (no git repo detected in this directory)"
+            return 0
+        fi
+        echo "No matching profile found for this location."
+        return 2
+    fi
+
+    # in a repo the truth needs no probe: git var resolves this very repo,
+    # environment variables, repo config and every include by itself
+    local a_ident c_ident a_name a_email c_name c_email eff_ssh
+    a_ident="$(git var GIT_AUTHOR_IDENT 2>/dev/null || true)"
+    c_ident="$(git var GIT_COMMITTER_IDENT 2>/dev/null || true)"
+    current_parse_ident "$a_ident"; a_name="$CI_NAME"; a_email="$CI_EMAIL"
+    current_parse_ident "$c_ident"; c_name="$CI_NAME"; c_email="$CI_EMAIL"
+    eff_ssh="$(git config core.sshCommand 2>/dev/null || true)"
+
+    if [ "$have_rule" = 1 ]; then
+        local exp_id="$P_id" exp_name="$P_name" exp_email="$P_email" exp_key="$P_key_file"
+        local pf="${PROFILES_DIR}/${exp_id}.gitconfig" exp_ssh=""
+        if [ -f "$pf" ]; then
+            exp_ssh="$(git config --file "$pf" core.sshCommand 2>/dev/null || true)"
+        fi
+        local mismatch=0 hint
+        [ "$a_name" = "$exp_name" ] && [ "$a_email" = "$exp_email" ] || mismatch=1
+        [ "$c_name" = "$exp_name" ] && [ "$c_email" = "$exp_email" ] || mismatch=1
+        # ssh is compared whenever the profile pins one — keyed always, and
+        # keyless-nested, whose neutralizing pin is part of the contract
+        if [ -n "$exp_ssh" ]; then
+            [ "$eff_ssh" = "$exp_ssh" ] || mismatch=1
+        fi
+
+        if [ "$mismatch" = 0 ]; then
+            print_current "Current profile"
+            return 0
+        fi
+
+        echo "Profile '${exp_id}' applies here by folder rule, but git resolves differently:"
+        if [ "$a_name" != "$exp_name" ] || [ "$a_email" != "$exp_email" ]; then
+            echo "  author:    ${a_name:-?} <${a_email:-?}>  — profile expects ${exp_name} <${exp_email}>"
+            hint="$(current_source_hint author.email)"
+            [ -n "$hint" ] || hint="$(current_source_hint user.email)"
+            [ -n "$hint" ] && echo "             (user.email/author.email from: $hint)"
+        fi
+        if [ "$c_name" != "$exp_name" ] || [ "$c_email" != "$exp_email" ]; then
+            echo "  committer: ${c_name:-?} <${c_email:-?}>  — profile expects ${exp_name} <${exp_email}>"
+        fi
+        if [ -n "$exp_ssh" ] && [ "$eff_ssh" != "$exp_ssh" ]; then
+            echo "  ssh:       ${eff_ssh:-(none)}  — profile expects ${exp_ssh:-(none)}"
+        fi
+        echo "Run 'git persona check' for a full audit."
+        return 1
+    fi
+
+    # no folder rule — a use-pinned repo still counts when the whole resolved
+    # identity is exactly one profile's. Two passes, strongest signal first:
+    # the exact SSH command distinguishes twins that share name and email,
+    # and exact comparison keeps a key path from matching one it prefixes.
+    if [ -n "$eff_ssh" ]; then
+        for conf in "${PROFILES_DIR}"/*.conf; do
+            [ -f "$conf" ] || continue
+            load_conf_valid "$conf" || continue
+            if [ -n "$P_key_file" ] && ssh_command_matches "$eff_ssh" "$P_key_file"; then
+                if [ "$a_name" = "$P_name" ] && [ "$a_email" = "$P_email" ] && [ "$c_name" = "$P_name" ] && [ "$c_email" = "$P_email" ]; then
+                    print_current "Current profile"
+                    echo "  (pinned in this repo's own config; no folder rule covers this path)"
+                    return 0
+                fi
+            fi
+        done
+    fi
+    for conf in "${PROFILES_DIR}"/*.conf; do
+        [ -f "$conf" ] || continue
+        load_conf_valid "$conf" || continue
+        if [ "$a_name" = "$P_name" ] && [ "$a_email" = "$P_email" ] && [ "$c_name" = "$P_name" ] && [ "$c_email" = "$P_email" ]; then
+            print_current "Current profile"
+            echo "  (pinned in this repo's own config; no folder rule covers this path)"
+            return 0
+        fi
+    done
 
     echo "No matching profile found for this location."
+    if [ -n "$a_name" ] || [ -n "$a_email" ]; then
+        echo "  git would commit as: ${a_name:-?} <${a_email:-?}>"
+    fi
+    return 2
 }
 
 # ── Main ─────────────────────────────────────────────────────────────────────

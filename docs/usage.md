@@ -114,7 +114,15 @@ Show which profile applies to the current directory.
 git persona current
 ```
 
-If inside a git repo, it reads the effective git config and matches it to a profile. If not in a git repo, it checks if the current directory is under any profile's base directory.
+The command judges what git actually resolves in this repo — `git var
+GIT_AUTHOR_IDENT` and the committer, environment variables and repo config
+included — never the profile's stored values. When a folder rule applies but
+the resolved identity or SSH command differs, the output shows both sides and
+names the source file or environment variable.
+
+Exit codes: 0 — the profile that applies here is what git will really use (or,
+outside a repo, a profile would apply); 1 — a profile applies but the resolved
+identity or SSH command diverges from it; 2 — no profile applies here.
 
 ### `check`
 

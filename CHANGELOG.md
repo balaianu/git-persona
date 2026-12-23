@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `git persona check [--fix]`: audits the setup for the ways a profile can silently lose — ordering inversions, dangling rules, missing keys, keyless SSH drift, global `author.*`/`committer.*` overrides — and verifies what git would actually resolve in every ruled folder. `--fix` repairs the mechanical cases and reports what remains.
 - `GIT_CONFIG_GLOBAL` is now honored everywhere, matching git's own behavior.
 
+### Changed
+- `current` now judges what git actually resolves in the repo — `git var` author and committer, environment variables, repo config and includes — and no longer trusts an SSH command match alone. It exits nonzero on divergence: 1 when a profile applies but the resolved identity or SSH command differs, 2 when no profile applies. It used to exit 0 in every case; scripts and hooks can now rely on it.
+
 ### Fixed
 - `check` no longer crashes in a fresh home, never writes state directories to audit, and reports exit code 2 when the audit itself cannot run. Its probe now mirrors git's real source semantics — `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL` precedence, relative include paths, slashless `gitdir` patterns — and says honestly when a rule cannot be fully verified instead of claiming "no problems found".
 - A relative include path below the rules, a slashless-pattern user rule, and XDG author overrides are now detected as the identity hazards they are.
