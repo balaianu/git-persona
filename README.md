@@ -37,7 +37,7 @@ git persona current    # what git will actually commit as, right here
 
 `current` judges what git really resolves in the repo — environment variables, repo config and includes included — never just what the profile claims. It exits 0 when the right identity is in effect, 1 when a profile applies but something diverges, 2 when no profile applies — so it works in hooks and scripts.
 
-**Already a user upgrading?** Run `git persona check` once — ordering hazards in existing setups repair themselves with `git persona check --fix`.
+**Already a user upgrading?** Run `git persona check --fix` once after installing. Ordering hazards in existing setups repair themselves, and setups that predate the protective `[user]`/`[core]` sections pick them up — without them, a later `git config --global` write can still land below the rules and silently override every profile.
 
 ## Why not plain includeIf?
 

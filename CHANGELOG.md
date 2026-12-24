@@ -4,6 +4,13 @@ All notable changes to git-persona are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.2] - 2026-12-24
+
+**Upgrading from any earlier version: run `git persona check --fix` once after installing.** The protective `[user]`/`[core]` sections only land through normalization, and a setup that never ran it carries no armor — `check` now says so instead of reporting no problems.
+
+### Fixed
+- `check` now audits the armor itself, not only what git resolves today. With rules present, later `git config --global` writes need a landing site above them: git edits the section a key already lives in, writes a new key into the *last* matching section, and appends a new section at end of file when none exists. So a setup with no `[user]` or `[core]` section at all — or one whose last such section sits below the profile rules, even an empty one — is an inversion window the resolution probe cannot see, because nothing has been written yet. `check` reports both shapes and `check --fix` repairs them; when your own include blocks the repair, the finding says so and stays manual. A config without rules is correctly silent: with nothing to invert against, there is nothing to protect.
+
 ## [2.0.1] - 2026-12-24
 
 ### Fixed
