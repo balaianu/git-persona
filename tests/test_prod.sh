@@ -1066,6 +1066,98 @@ mkdir -p r; git init -q r
 out=$(cd r && gp use p >/dev/null 2>&1 && gp use q 2>&1)
 if printf '%s\n' "$out" | grep -q 'if it was your own'; then FAIL=$((FAIL+1)); FAILED_TESTS+=("B1d ours called yours"); echo "  FAIL: B1d [$(printf '%s\n' "$out" | grep sshCommand)]"; else PASS=$((PASS+1)); echo "  PASS: B1d no false ownership note"; fi
 
+echo "== V1: rules without any user/core sections are an armor finding, repaired by --fix"
+new
+gp create work Work w@w.x ~/work --no-ssh-key >/dev/null 2>&1
+# strip back to a pre-2.0 shape: rules survive, seeds never existed
+cat > ~/.gitconfig <<EOF
+[includeIf "gitdir:$HOME/work/"]
+	path = $HOME/.config/git-persona/profiles/work.gitconfig
+EOF
+out=$(gp check 2>&1)
+ok "V1 check fails" "1" "$?"
+ok_contains "V1 names the missing user section" "no [user] section exists" "$out"
+ok_contains "V1 names the missing core section" "no [core] section exists" "$out"
+gp check --fix >/dev/null 2>&1
+gp check >/dev/null 2>&1
+ok "V1 clean after repair" "0" "$?"
+grep -q "^\[user\]" ~/.gitconfig && grep -q "^\[core\]" ~/.gitconfig
+ok "V1 seeds exist after repair" "0" "$?"
+
+echo "== V2: empty sections below the rules are a write trap even without keys"
+new
+gp create work Work w@w.x ~/work --no-ssh-key >/dev/null 2>&1
+cat > ~/.gitconfig <<EOF
+[includeIf "gitdir:$HOME/work/"]
+	path = $HOME/.config/git-persona/profiles/work.gitconfig
+
+[user]
+[core]
+EOF
+out=$(gp check 2>&1)
+ok "V2 check fails" "1" "$?"
+ok_contains "V2 names the user write trap" "last [user] section sits below the profile rules" "$out"
+gp check --fix >/dev/null 2>&1
+gp check >/dev/null 2>&1
+ok "V2 clean after repair" "0" "$?"
+# repair is reordering: the sections must sit above the cluster now
+upos=$(grep -n "^\[user\]" ~/.gitconfig | head -1 | cut -d: -f1)
+rpos=$(grep -n '^\[includeIf' ~/.gitconfig | head -1 | cut -d: -f1)
+[ "$upos" -lt "$rpos" ]
+ok "V2 user section above the cluster after repair" "0" "$?"
+
+echo "== V3: sections above the rules are valid armor — no finding"
+new
+gp create work Work w@w.x ~/work --no-ssh-key >/dev/null 2>&1
+cat > ~/.gitconfig <<EOF
+[user]
+	name = Top
+	email = t@t.x
+[core]
+[includeIf "gitdir:$HOME/work/"]
+	path = $HOME/.config/git-persona/profiles/work.gitconfig
+EOF
+out=$(gp check 2>&1)
+ok "V3 check clean" "0" "$?"
+case "$out" in
+    *"section"*) FAIL=$((FAIL+1)); FAILED_TESTS+=("V3 false armor finding"); echo "  FAIL: V3 [$out]" ;;
+    *) PASS=$((PASS+1)); echo "  PASS: V3 no armor finding" ;;
+esac
+
+echo "== V4: a user include between rules and section makes repair manual"
+new
+gp create work Work w@w.x ~/work --no-ssh-key >/dev/null 2>&1
+echo "[alias]
+	st = status" > ~/extra
+cat > ~/.gitconfig <<EOF
+[includeIf "gitdir:$HOME/work/"]
+	path = $HOME/.config/git-persona/profiles/work.gitconfig
+[include]
+	path = $HOME/extra
+[user]
+[core]
+EOF
+out=$(gp check 2>&1)
+ok_contains "V4 repair is manual across includes" "move the section or the rules by hand" "$out"
+gp check --fix >/dev/null 2>&1
+gp check >/dev/null 2>&1
+ok "V4 still unclean after --fix" "1" "$?"
+
+echo "== V5: a second empty section below the rules traps new-key writes"
+new
+gp create work Work w@w.x ~/work --no-ssh-key >/dev/null 2>&1
+cat > ~/.gitconfig <<EOF
+[user]
+	name = Top
+	email = t@t.x
+[core]
+[includeIf "gitdir:$HOME/work/"]
+	path = $HOME/.config/git-persona/profiles/work.gitconfig
+[user]
+EOF
+out=$(gp check 2>&1)
+ok_contains "V5 last-instance trap named" "last [user] section sits below the profile rules" "$out"
+
 echo ""
 echo "============================================"
 echo "Results: $PASS passed, $FAIL failed"
