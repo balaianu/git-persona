@@ -4,6 +4,12 @@ All notable changes to git-persona are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.1] - 2026-12-24
+
+### Fixed
+- `check` reported findings that did not exist on macOS, where the temporary folder is always reached through a symlink: git matches includeIf rules against the canonicalized repository path, so the audit's scratch must be spelled canonically too.
+- Test suite portability for macOS and BSD userland: `sed -i` usage, GNU-only `timeout`, and scratch paths that assumed a symlink-free temporary root.
+
 ## [2.0.0] - 2026-12-23
 
 ### Added
