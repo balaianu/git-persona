@@ -2321,6 +2321,11 @@ build_probe_config() {
     PROBE_PARTIAL=""
     PROBE_INCN=0
     PROBE_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/git-persona-probe.XXXXXX")" || return 1
+    # physical spelling: git matches includeIf gitdir rules against the
+    # canonicalized repository path, so a scratch reached through a symlink —
+    # macOS TMPDIR always is one, /var is a link to /private/var — would make
+    # every translated rule miss and report findings that do not exist
+    PROBE_SCRATCH="$(cd "$PROBE_SCRATCH" && pwd -P)" || return 1
     PROBE_COPY="${PROBE_SCRATCH}/config"
     : > "$PROBE_COPY" || return 1
 
